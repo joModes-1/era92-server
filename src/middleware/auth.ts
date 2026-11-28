@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-import { verifyToken, JwtPayload } from '@/utils/jwt';
+import { verifyToken, isRefreshToken, JwtPayload } from '@/utils/jwt';
 import { createAppError } from '@/middleware/errorHandler';
 import { getPool } from '@/db';
 
@@ -46,6 +46,10 @@ export function authenticate(req: Request, _res: Response, next: NextFunction): 
   
   try {
     const payload = verifyToken(token);
+    if (isRefreshToken(payload)) {
+      next(createAppError(401, 'INVALID_TOKEN', 'Invalid access token'));
+      return;
+    }
     req.actor = payload;
     if (payload.type === 'staff') touchStaffPresence(payload.sub);
     next();

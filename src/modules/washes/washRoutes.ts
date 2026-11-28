@@ -14,6 +14,7 @@ import {
 } from '@/modules/dispatch';
 import { notify } from '@/modules/notify';
 import { generateReceiptNo } from '@/utils/receiptNo';
+import { normalizeUgPhone, sendSms, smsEnabled } from '@/utils/sms';
 
 const router = Router();
 
@@ -54,14 +55,18 @@ const startSchema = z.object({
   start_token: z.string().optional(),
   service_id: z.string().uuid().optional(),
   vehicle_class_id: z.string().uuid(),
-  plate: z.string().optional(),
+  plate: z.string().max(20).optional(),
   // Captured on the car-details step: two identical silver saloons in the
   // yard are told apart by colour, not by plate the worker cannot see.
   vehicle_color: z.string().max(40).optional(),
   use_free_wash: z.boolean().optional().default(false),
+  // A walk-in who doesn't want the app can still give a phone number: the
+  // wash is put on that number's account (made on the spot if new), so it
+  // earns points, and an SMS receipt goes to it at payment.
+  client_phone: z.string().max(20).optional(),
 });
 
-router.post('/', requireRole('orgadmin', 'manager', 'worker'), async (req: Request, res: Response, next: NextFunction) => {
+router.post('/',requireRole('orgadmin', 'manager', 'worker'), async (req: Request, res: Response, next: NextFunction) => {
   const pool = getPool();
   const orgId = getOrgId(req.actor!);
   const workerId = req.actor!.sub;
@@ -71,6 +76,15 @@ router.post('/', requireRole('orgadmin', 'manager', 'worker'), async (req: Reque
     next(createAppError(400, 'NO_BRANCH', 'Staff must have a branch to start a wash'));
     return;
   }
+
+  // The schema above was declared but never applied, so nothing bounded
+  // the fields (a long plate went straight into the SMS receipt).
+  const parsed = startSchema.safeParse(req.body);
+  if (!parsed.success) {
+    next(parsed.error);
+    return;
+  }
+  req.body = parsed.data;
 
   // Use raw query for transactional start
   const client = await pool.connect();
@@ -203,9 +217,64 @@ router.post('/', requireRole('orgadmin', 'manager', 'worker'), async (req: Reque
       }
     }
 
+    // 5b. Walk-in with a phone number (no app, so no start token).
+    if (!clientId && req.body.client_phone) {
+      const phone = normalizeUgPhone(String(req.body.client_phone));
+      if (!phone) {
+        await client.query('ROLLBACK');
+        next(createAppError(422, 'BAD_PHONE', "That phone number doesn't look right. Use a Ugandan number like 0772 123 456."));
+        return;
+      }
+      // A worker putting points on their own (or a colleague's) number would
+      // be paying themselves; staff earn worker points instead.
+      const staffPhone = await client.query(
+        `SELECT 1 FROM staff_users WHERE phone = $1 AND org_id = $2 LIMIT 1`,
+        [phone, orgId]
+      );
+      if (staffPhone.rows.length > 0) {
+        await client.query('ROLLBACK');
+        next(createAppError(422, 'STAFF_PHONE', "That's a staff number. Use the client's own number, or leave it empty."));
+        return;
+      }
+      // Looked up across every business, the way sign-in finds a number: a
+      // second row for the same number in another business would make
+      // sign-in pick between two accounts.
+      const found = await client.query(
+        `SELECT id, org_id FROM clients WHERE phone = $1 ORDER BY phone_verified DESC, created_at ASC LIMIT 1`,
+        [phone]
+      );
+      if (found.rows.length > 0 && found.rows[0].org_id !== orgId) {
+        await client.query('ROLLBACK');
+        next(createAppError(422, 'PHONE_NOT_HERE', "This number can't collect points at this branch. Leave the phone empty to carry on."));
+        return;
+      }
+      if (found.rows.length > 0) {
+        clientId = found.rows[0].id;
+      } else {
+        // Unverified until the person signs in to the app with this number
+        // (phoneAuth then treats it as their new account and asks a name).
+        const username = 'walkin_' + Math.random().toString(36).substring(2, 10);
+        const made = await client.query(
+          `INSERT INTO clients (org_id, full_name, phone, phone_verified, username, email, email_verified, password_hash)
+           VALUES ($1, 'Customer', $2, false, $3, $4, false, NULL) RETURNING id`,
+          [orgId, phone, username, `${username}@walkin.local`]
+        );
+        clientId = made.rows[0].id;
+      }
+      clientAttachMethod = 'walk_in_phone';
+    }
+
     // 6. Free wash check
     let isRedemption = false;
     if (req.body.use_free_wash) {
+      // A typed phone number proves nothing about who is at the bay: anyone
+      // could spend a regular's saved free wash with it. A free wash needs
+      // the client's own code from the app.
+      if (clientAttachMethod === 'walk_in_phone') {
+        await client.query('ROLLBACK');
+        next(createAppError(422, 'NEEDS_APP_CODE', "A free wash needs the client's code from their app."));
+        return;
+      }
       if (!clientId) {
         await client.query('ROLLBACK');
         next(createAppError(422, 'NO_CLIENT', 'Need a client attached to use free wash'));
@@ -274,7 +343,8 @@ router.post('/', requireRole('orgadmin', 'manager', 'worker'), async (req: Reque
 
     // 11. Client loyalty info
     let loyaltyInfo: any = null;
-    if (clientId) {
+    // Not for a typed number: it would show any number's balance to the worker.
+    if (clientId && clientAttachMethod !== 'walk_in_phone') {
       const acct = await client.query(
         `SELECT wash_count, free_wash_credits FROM loyalty_accounts WHERE client_id = $1`,
         [clientId]
@@ -297,6 +367,9 @@ router.post('/', requireRole('orgadmin', 'manager', 'worker'), async (req: Reque
         service_name: service.name,
         vehicle_class_name: vehicleClass.name,
         client_name: clientId ? 'Attached' : null,
+        client_attached: !!clientId,
+        client_points_to_award: clientId && service.earns_point ? Number(service.client_points_awarded) : 0,
+        worker_points_to_award: Number(service.worker_points_awarded),
         is_redemption: isRedemption,
         loyalty: loyaltyInfo,
         duplicate_warning: duplicateWarning,
@@ -343,9 +416,10 @@ router.get('/queue', requireRole('orgadmin', 'manager', 'worker'), async (req: R
       `SELECT w.id, w.job_no, w.plate, w.quoted_amount_ugx, w.started_at,
               w.is_redemption, w.promo_key, w.started_by_worker_id, w.worker_points_to_award,
               w.declared_payment_method, w.paid_online_at, w.online_payment_ref, w.points_value_ugx,
+              w.vehicle_color, w.client_points_to_award, (w.origin = 'worker') AS walk_in,
               vc.name as vehicle_class_name, s.name as service_name,
               su.full_name as worker_name,
-              c.full_name as client_name,
+              CASE WHEN w.client_attach_method = 'walk_in_phone' THEN NULL ELSE c.full_name END as client_name,
               EXTRACT(EPOCH FROM (now() - w.started_at)) / 60 as elapsed_minutes
        FROM washes w
        JOIN vehicle_classes vc ON w.vehicle_class_id = vc.id
@@ -362,9 +436,10 @@ router.get('/queue', requireRole('orgadmin', 'manager', 'worker'), async (req: R
       `SELECT w.id, w.job_no, w.plate, w.quoted_amount_ugx, w.wash_done_at,
               w.is_redemption, w.promo_key, w.started_by_worker_id, w.worker_points_to_award,
               w.declared_payment_method, w.paid_online_at, w.online_payment_ref, w.points_value_ugx,
+              w.vehicle_color, w.client_points_to_award, (w.origin = 'worker') AS walk_in,
               vc.name as vehicle_class_name, s.name as service_name,
               su.full_name as worker_name,
-              c.full_name as client_name,
+              CASE WHEN w.client_attach_method = 'walk_in_phone' THEN NULL ELSE c.full_name END as client_name,
               EXTRACT(EPOCH FROM (now() - w.wash_done_at)) / 60 as elapsed_minutes
        FROM washes w
        JOIN vehicle_classes vc ON w.vehicle_class_id = vc.id
@@ -428,7 +503,8 @@ router.get('/queue', requireRole('orgadmin', 'manager', 'worker'), async (req: R
       if (onDuty) await recordOffers(pool, req.actor!.sub, requestedResult.rows.map((r) => r.id));
       stats = await offerStats(pool, req.actor!.sub);
       const done = await pool.query(
-        `SELECT w.id, w.job_no, w.plate, w.amount_ugx, w.settled_at, w.worker_points_to_award,
+        `SELECT w.id, w.job_no, w.plate, w.amount_ugx, w.settled_at, w.worker_points_to_award, w.worker_commission_ugx,
+                (w.origin = 'worker') AS walk_in,
                 vc.name AS vehicle_class_name, s.name AS service_name
            FROM washes w
            JOIN vehicle_classes vc ON vc.id = w.vehicle_class_id
@@ -761,6 +837,42 @@ router.post('/:id/settle', requireRole('orgadmin', 'manager', 'worker'), async (
   }
 });
 
+/**
+ * The SMS receipt for a walk-in who gave a phone number but has no app. A
+ * client signed in to the app gets the push instead, so this only goes to
+ * numbers with no device registered. Never throws: the car is settled
+ * whatever happens to the text.
+ */
+async function sendWalkInReceipt(
+  pool: any, wash: any, receiptNo: string, amountUgx: number,
+  points: { points: number; account: any } | null
+): Promise<void> {
+  try {
+    if (!smsEnabled()) return;
+    const r = await pool.query(
+      `SELECT c.phone,
+              EXISTS (SELECT 1 FROM devices d WHERE d.owner_type = 'client' AND d.owner_id = c.id) AS has_app
+         FROM clients c
+        WHERE c.id = $1`,
+      [wash.client_id]
+    );
+    const row = r.rows[0];
+    if (!row?.phone || row.has_app) return;
+    const earned = Number(points?.points || 0);
+    const balance = points?.account?.balance;
+    // Kept under 160 characters: a longer text is billed as two.
+    const text =
+      `92 CarWash: UGX ${Number(amountUgx).toLocaleString('en-US')} paid` +
+      `${wash.plate ? ` for ${wash.plate}` : ''}. Receipt ${receiptNo}.` +
+      (earned > 0
+        ? ` +${earned} points${balance != null ? ` (total ${balance})` : ''}. Get our app on this number to use them.`
+        : ' Thank you!');
+    await sendSms(row.phone, text);
+  } catch (e: any) {
+    console.error(`[SMS] walk-in receipt failed: ${e?.message}`);
+  }
+}
+
 // ─── Core settle logic (shared between settle-by-token and settle/:id) ───
 
 interface SettleOpts {
@@ -1051,6 +1163,9 @@ async function settleWash(
         });
       }
     }
+    if (wash.client_id && wash.client_attach_method === 'walk_in_phone') {
+      sendWalkInReceipt(pool, wash, receiptNo, amountUgx, clientPointsResult).catch(() => {});
+    }
     if (isHandover) {
       // Get starter name for notification
       const starterResult = await pool.query(`SELECT full_name FROM staff_users WHERE id = $1`, [wash.started_by_worker_id]);
@@ -1296,7 +1411,7 @@ router.post('/:id/apply-free-wash', requireRole('orgadmin', 'manager', 'worker')
     const { id } = req.params;
 
     const washResult = await pool.query(
-      `SELECT id, client_id, status, is_redemption FROM washes WHERE id = $1`,
+      `SELECT id, client_id, status, is_redemption, client_attach_method FROM washes WHERE id = $1`,
       [id]
     );
     if (washResult.rows.length === 0) {
@@ -1315,6 +1430,11 @@ router.post('/:id/apply-free-wash', requireRole('orgadmin', 'manager', 'worker')
     }
     if (wash.is_redemption) {
       next(createAppError(409, 'ALREADY_FREE', 'This wash is already free'));
+      return;
+    }
+    // Same rule as at start: a typed phone number can't spend a free wash.
+    if (wash.client_attach_method === 'walk_in_phone') {
+      next(createAppError(422, 'NEEDS_APP_CODE', "A free wash needs the client's code from their app."));
       return;
     }
 

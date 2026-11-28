@@ -1,6 +1,7 @@
 import { Pool, types } from 'pg';
 import { getEnv } from '@/config';
 import { dbConnection } from '@/db/connection';
+import { BUSINESS_TIME_ZONE } from '@/utils/localDay';
 
 // A DATE column is a calendar day, not an instant. node-postgres parses it
 // into a JS Date at *local* midnight, which then serialises to JSON as the
@@ -35,6 +36,22 @@ export function getPool(): Pool {
     // connection and opens a fresh one for the next query.
     pool.on('error', (err) => {
       console.error('[db] idle connection error (pool will reconnect):', err.message);
+    });
+
+    // Every `timestamp::date`, `::time` and `now()::date` in the queries
+    // means the business's day — Uganda's — not the database server's.
+    // A host left on UTC counted a 1 a.m. wash on the previous day and put
+    // "today" three hours late. So "today" in a query is CURRENT_DATE —
+    // never (now() AT TIME ZONE 'UTC')::date, which would compare a Kampala
+    // date with a UTC one and show yesterday from midnight to 3 a.m.
+    //
+    // Session-level, so DATABASE_URL must be a direct connection or a
+    // session-mode pooler: a transaction-mode pooler (PgBouncer/Supavisor
+    // on 6543) would not keep it.
+    pool.on('connect', (client) => {
+      client.query(`SET TIME ZONE '${BUSINESS_TIME_ZONE}'`).catch((err) => {
+        console.error('[db] could not set the session time zone:', err.message);
+      });
     });
   }
   return pool;

@@ -35,7 +35,7 @@ router.post('/delete-account', authenticate, async (req: Request, res: Response,
       return;
     }
 
-    const result = await conn.query('SELECT id, status FROM clients WHERE id = $1', [req.actor.sub]);
+    const result = await conn.query('SELECT id, status, phone FROM clients WHERE id = $1', [req.actor.sub]);
     if (result.rows.length === 0) {
       next(createAppError(404, 'NOT_FOUND', 'Client not found'));
       return;
@@ -71,6 +71,19 @@ router.post('/delete-account', authenticate, async (req: Request, res: Response,
       'UPDATE refresh_tokens SET revoked_at = now() WHERE owner_type = $1 AND owner_id = $2 AND revoked_at IS NULL',
       ['client', req.actor.sub]
     );
+
+    // What else points back at the person. The wash and payment rows stay
+    // (the business's accounts need them) but lose the number plate, car
+    // colour and the phone that paid; push tokens and sign-in codes go.
+    await conn.query(
+      'UPDATE washes SET plate = NULL, vehicle_color = NULL, payer_phone = NULL WHERE client_id = $1',
+      [req.actor.sub]
+    );
+    await conn.query('UPDATE payments SET payer_phone = NULL WHERE client_id = $1', [req.actor.sub]);
+    await conn.query('DELETE FROM devices WHERE owner_type = $1 AND owner_id = $2', ['client', req.actor.sub]);
+    if (result.rows[0].phone) {
+      await conn.query('DELETE FROM otp_codes WHERE phone = $1', [result.rows[0].phone]);
+    }
 
     await conn.query('COMMIT');
     res.json({ ok: true, data: { message: 'Account deleted' } });

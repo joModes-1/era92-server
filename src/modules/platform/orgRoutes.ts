@@ -123,7 +123,7 @@ router.get('/orgs', async (req: Request, res: Response, next: NextFunction) => {
         (SELECT COALESCE(SUM(pay.amount_ugx), 0) FROM org_payments pay WHERE pay.org_id = o.id) AS paid_total_ugx,
         (SELECT MAX(pay.created_at) FROM org_payments pay WHERE pay.org_id = o.id) AS last_paid_at,
         CASE WHEN o.next_due_at IS NULL THEN NULL
-             ELSE (o.next_due_at::date - (now() AT TIME ZONE 'UTC')::date)
+             ELSE (o.next_due_at::date - CURRENT_DATE)
         END AS days_to_due
       FROM organizations o
       LEFT JOIN subscription_plans p ON p.id = o.plan_id
@@ -241,7 +241,7 @@ router.get('/orgs/:id', async (req: Request, res: Response, next: NextFunction) 
         (SELECT MAX(w.started_at) FROM washes w WHERE w.org_id = o.id) AS last_activity_at,
         (SELECT COALESCE(SUM(pay.amount_ugx), 0) FROM org_payments pay WHERE pay.org_id = o.id) AS paid_total_ugx,
         CASE WHEN o.next_due_at IS NULL THEN NULL
-             ELSE (o.next_due_at::date - (now() AT TIME ZONE 'UTC')::date)
+             ELSE (o.next_due_at::date - CURRENT_DATE)
         END AS days_to_due
       FROM organizations o
       LEFT JOIN subscription_plans p ON p.id = o.plan_id
@@ -827,13 +827,13 @@ router.get('/billing/summary', async (_req: Request, res: Response, next: NextFu
     const attention = await pool.query(`
       SELECT o.id, o.name, o.billing_status, o.next_due_at::date AS next_due_at,
              p.name AS plan_name, p.price_ugx AS plan_price_ugx,
-             (o.next_due_at::date - (now() AT TIME ZONE 'UTC')::date) AS days_to_due
+             (o.next_due_at::date - CURRENT_DATE) AS days_to_due
       FROM organizations o
       LEFT JOIN subscription_plans p ON p.id = o.plan_id
       WHERE o.billing_status <> 'cancelled'
         AND (o.billing_status = 'past_due'
              OR (o.next_due_at IS NOT NULL
-                 AND o.next_due_at::date <= (now() AT TIME ZONE 'UTC')::date + 7))
+                 AND o.next_due_at::date <= CURRENT_DATE + 7))
       ORDER BY o.next_due_at NULLS LAST
       LIMIT 25
     `);

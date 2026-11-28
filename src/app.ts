@@ -46,6 +46,7 @@ import exceptionRouter from '@/modules/washes/exceptionRoutes';
 import settingsRouter from '@/modules/settings/settingsRoutes';
 import walletRouter from '@/modules/wallet/walletRoutes';
 import { clientPaymentRouter, publicPaymentRouter } from '@/modules/payments';
+import { localDay } from '@/utils/localDay';
 
 export const logger = pino({
   name: 'carwash-api',
@@ -53,6 +54,9 @@ export const logger = pino({
 });
 
 const app = express();
+// One proxy (nginx) in front: req.ip is then the visitor's address from
+// X-Forwarded-For, which the sign-in rate limits key on.
+app.set('trust proxy', 1);
 
 // Middleware
 app.use(helmet());
@@ -336,8 +340,8 @@ app.get('/api/v1/audit-logs', authenticate, requirePasswordChanged, requireRole(
     const pool = getPool();
     const orgId = getOrgId(req.actor!);
     const action = req.query.action as string | undefined;
-    const from = req.query.from as string || new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
-    const to = req.query.to as string || new Date().toISOString().slice(0, 10);
+    const from = req.query.from as string || localDay(-30);
+    const to = req.query.to as string || localDay();
     const limit = Math.min(parseInt(req.query.limit as string) || 50, 200);
     const offset = Math.max(parseInt(req.query.offset as string) || 0, 0);
 

@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { getPool } from '@/db';
 import { createAppError } from '@/middleware/errorHandler';
 import { requireRole, getOrgId } from '@/middleware/requireRole';
+import { localDay } from '@/utils/localDay';
 
 const router = Router();
 
@@ -26,7 +27,7 @@ router.get('/daily', requireRole('orgadmin', 'manager'), async (req: Request, re
   try {
     const pool = getPool();
     const orgId = getOrgId(req.actor!);
-    const date = (req.query.date as string) || new Date().toISOString().slice(0, 10);
+    const date = (req.query.date as string) || localDay();
     let pIdx = 1;
     const params: any[] = [orgId];
     let branchClause = '';
@@ -149,8 +150,8 @@ router.get('/workers', requireRole('orgadmin', 'manager'), async (req: Request, 
   try {
     const pool = getPool();
     const orgId = getOrgId(req.actor!);
-    const from = req.query.from as string || new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
-    const to = req.query.to as string || new Date().toISOString().slice(0, 10);
+    const from = req.query.from as string || localDay(-7);
+    const to = req.query.to as string || localDay();
     let pIdx = 3;
     const params: any[] = [orgId, from, to];
     let branchClause = '';
@@ -206,8 +207,8 @@ router.get('/car-type-mix', requireRole('orgadmin', 'manager'), async (req: Requ
   try {
     const pool = getPool();
     const orgId = getOrgId(req.actor!);
-    const from = req.query.from as string || new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
-    const to = req.query.to as string || new Date().toISOString().slice(0, 10);
+    const from = req.query.from as string || localDay(-7);
+    const to = req.query.to as string || localDay();
     let pIdx = 3;
     const params: any[] = [orgId, from, to];
     let branchClause = '';
@@ -285,8 +286,8 @@ router.get('/cash-variance', requireRole('orgadmin', 'manager'), async (req: Req
   try {
     const pool = getPool();
     const orgId = getOrgId(req.actor!);
-    const from = req.query.from as string || new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
-    const to = req.query.to as string || new Date().toISOString().slice(0, 10);
+    const from = req.query.from as string || localDay(-7);
+    const to = req.query.to as string || localDay();
     let pIdx = 3;
     const params: any[] = [orgId, from, to];
     let branchClause = '';
@@ -355,8 +356,8 @@ router.get('/handovers', requireRole('orgadmin', 'manager'), async (req: Request
   try {
     const pool = getPool();
     const orgId = getOrgId(req.actor!);
-    const from = req.query.from as string || new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
-    const to = req.query.to as string || new Date().toISOString().slice(0, 10);
+    const from = req.query.from as string || localDay(-7);
+    const to = req.query.to as string || localDay();
     let pIdx = 3;
     const params: any[] = [orgId, from, to];
     let branchClause = '';
@@ -410,8 +411,8 @@ router.get('/unverified', requireRole('orgadmin', 'manager'), async (req: Reques
   try {
     const pool = getPool();
     const orgId = getOrgId(req.actor!);
-    const from = req.query.from as string || new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
-    const to = req.query.to as string || new Date().toISOString().slice(0, 10);
+    const from = req.query.from as string || localDay(-7);
+    const to = req.query.to as string || localDay();
     let pIdx = 3;
     const params: any[] = [orgId, from, to];
     let branchClause = '';
@@ -454,8 +455,8 @@ router.get('/cancellations', requireRole('orgadmin', 'manager'), async (req: Req
   try {
     const pool = getPool();
     const orgId = getOrgId(req.actor!);
-    const from = req.query.from as string || new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
-    const to = req.query.to as string || new Date().toISOString().slice(0, 10);
+    const from = req.query.from as string || localDay(-7);
+    const to = req.query.to as string || localDay();
     let pIdx = 3;
     const params: any[] = [orgId, from, to];
     let branchClause = '';
@@ -491,8 +492,8 @@ router.get('/durations', requireRole('orgadmin', 'manager'), async (req: Request
   try {
     const pool = getPool();
     const orgId = getOrgId(req.actor!);
-    const from = req.query.from as string || new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
-    const to = req.query.to as string || new Date().toISOString().slice(0, 10);
+    const from = req.query.from as string || localDay(-7);
+    const to = req.query.to as string || localDay();
     let pIdx = 3;
     const params: any[] = [orgId, from, to];
     let branchClause = '';
@@ -592,8 +593,8 @@ router.get('/exceptions', requireRole('orgadmin', 'manager'), async (req: Reques
   try {
     const pool = getPool();
     const orgId = getOrgId(req.actor!);
-    const from = req.query.from as string || new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
-    const to = req.query.to as string || new Date().toISOString().slice(0, 10);
+    const from = req.query.from as string || localDay(-7);
+    const to = req.query.to as string || localDay();
     let pIdx = 3;
     const params: any[] = [orgId, from, to];
     let branchClause = '';
@@ -698,8 +699,8 @@ router.get('/branches', requireRole('orgadmin'), async (req: Request, res: Respo
   try {
     const pool = getPool();
     const orgId = getOrgId(req.actor!);
-    const from = req.query.from as string || new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
-    const to = req.query.to as string || new Date().toISOString().slice(0, 10);
+    const from = req.query.from as string || localDay(-7);
+    const to = req.query.to as string || localDay();
 
     // Driven FROM branches, not FROM washes: a branch that took no money in
     // the period is still a branch the org admin owns and must see (a quiet
@@ -761,8 +762,8 @@ router.get('/trend', requireRole('orgadmin', 'manager'), async (req: Request, re
     const result = await pool.query(`
       WITH span AS (
         SELECT generate_series(
-          (now() AT TIME ZONE 'UTC')::date - ($2::int - 1),
-          (now() AT TIME ZONE 'UTC')::date,
+          CURRENT_DATE - ($2::int - 1),
+          CURRENT_DATE,
           '1 day'::interval
         )::date AS day
       )
@@ -839,7 +840,7 @@ router.get('/cash-position', requireRole('orgadmin', 'manager'), async (req: Req
       FROM shifts s
       JOIN branches b ON s.branch_id = b.id
       WHERE s.org_id = $1 AND s.status = 'closed'
-        AND s.closed_at::date = (now() AT TIME ZONE 'UTC')::date ${branchClause}
+        AND s.closed_at::date = CURRENT_DATE ${branchClause}
       GROUP BY b.id, b.name
       ORDER BY collected_ugx DESC
     `, params);
@@ -856,8 +857,8 @@ router.get('/price-changes', requireRole('orgadmin'), async (req: Request, res: 
   try {
     const pool = getPool();
     const orgId = getOrgId(req.actor!);
-    const from = req.query.from as string || new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
-    const to = req.query.to as string || new Date().toISOString().slice(0, 10);
+    const from = req.query.from as string || localDay(-30);
+    const to = req.query.to as string || localDay();
 
     const result = await pool.query(`
       SELECT al.created_at, al.actor_id, su.full_name AS actor_name,
@@ -881,8 +882,8 @@ router.get('/loyalty', requireRole('orgadmin'), async (req: Request, res: Respon
   try {
     const pool = getPool();
     const orgId = getOrgId(req.actor!);
-    const from = req.query.from as string || new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
-    const to = req.query.to as string || new Date().toISOString().slice(0, 10);
+    const from = req.query.from as string || localDay(-7);
+    const to = req.query.to as string || localDay();
 
     // Clients near reward (5/7 and 6/7)
     const nearReward = await pool.query(`
@@ -952,9 +953,9 @@ router.get('/platform/stats', async (req: Request, res: Response, next: NextFunc
         -- Today vs this month: a platform admin wants to know it is alive
         -- right now, not only that it did something three weeks ago.
         (SELECT COUNT(*) FROM washes
-           WHERE status = 'settled' AND started_at::date = (now() AT TIME ZONE 'UTC')::date) AS washes_today,
+           WHERE status = 'settled' AND started_at::date = CURRENT_DATE) AS washes_today,
         (SELECT COALESCE(SUM(amount_ugx), 0) FROM washes
-           WHERE status = 'settled' AND started_at::date = (now() AT TIME ZONE 'UTC')::date) AS gross_today,
+           WHERE status = 'settled' AND started_at::date = CURRENT_DATE) AS gross_today,
         (SELECT COUNT(*) FROM washes WHERE status = 'settled' AND started_at >= date_trunc('month', now())) AS washes_this_month,
         (SELECT COALESCE(SUM(amount_ugx), 0) FROM washes WHERE status = 'settled' AND started_at >= date_trunc('month', now())) AS gross_this_month,
         (SELECT COALESCE(SUM(amount_ugx), 0) FROM washes
@@ -978,8 +979,8 @@ router.get('/platform/stats', async (req: Request, res: Response, next: NextFunc
     const trend = await pool.query(`
       WITH span AS (
         SELECT generate_series(
-          (now() AT TIME ZONE 'UTC')::date - 13,
-          (now() AT TIME ZONE 'UTC')::date,
+          CURRENT_DATE - 13,
+          CURRENT_DATE,
           '1 day'::interval
         )::date AS day
       )

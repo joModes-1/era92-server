@@ -61,7 +61,7 @@ export async function refreshPayment(paymentId: string): Promise<any> {
       );
       await client.query('COMMIT');
       notify('client', cur.client_id || '', 'payment_received', { wash_id: cur.wash_id, amount_ugx: cur.amount_ugx });
-      return { ...cur, status: 'succeeded' };
+      return { ...cur, status: 'succeeded', provider_method: s.method };
     }
 
     await client.query(`UPDATE payments SET status = 'failed', provider_status = $2, updated_at = now() WHERE id = $1`, [paymentId, s.description]);
@@ -78,9 +78,28 @@ export async function refreshPayment(paymentId: string): Promise<any> {
 // ─── Client routes (authenticated; mounted at /me/payments) ──────────────
 export const clientPaymentRouter = Router();
 
+/**
+ * Where the PesaPal page sends the customer when they are done: the app's
+ * own link, which closes the in-app browser and drops them back in the app.
+ * Only this app's scheme (or Expo Go's, in development) — anything else
+ * would make /payments/return an open redirect.
+ */
+const APP_RETURN = /^(carwash92|exp):\/\/[\w\-.:/]*$/;
+
 const startSchema = z.object({
   wash_id: z.string().uuid(),
   phone: z.string().max(20).optional(),
+  return_url: z.string().max(200).regex(APP_RETURN).optional(),
+});
+
+/**
+ * GET /me/payments/available — whether mobile money can be paid in the app.
+ * Lets the app hide MTN / Airtel when PesaPal isn't configured, instead of
+ * offering them and then failing with "not available yet". Declared before
+ * GET /:id so "available" isn't read as a payment id.
+ */
+clientPaymentRouter.get('/available', (_req: Request, res: Response) => {
+  res.json({ ok: true, data: { online: pesapalEnabled() } });
 });
 
 clientPaymentRouter.post('/', async (req: Request, res: Response, next: NextFunction) => {
@@ -111,7 +130,8 @@ clientPaymentRouter.post('/', async (req: Request, res: Response, next: NextFunc
       amountUgx: amount,
       description: `Car wash${wash.job_no ? ` #${wash.job_no}` : ''}`,
       phone: body.phone,
-      callbackUrl: `${publicBase()}/api/v1/payments/return?ref=${encodeURIComponent(ref)}`,
+      callbackUrl: `${publicBase()}/api/v1/payments/return?ref=${encodeURIComponent(ref)}`
+        + (body.return_url ? `&app=${encodeURIComponent(body.return_url)}` : ''),
       orgId: wash.org_id,
     });
 
@@ -139,7 +159,10 @@ clientPaymentRouter.get('/:id', async (req: Request, res: Response, next: NextFu
     if (own.rows.length === 0) throw createAppError(404, 'NOT_FOUND', 'Payment not found');
     // Ask PesaPal now, so the app does not wait for the IPN to arrive.
     const p = await refreshPayment(String(req.params.id));
-    res.json({ ok: true, data: { id: p.id, status: p.status, amount_ugx: p.amount_ugx, wash_id: p.wash_id } });
+    // paid_with: how the customer actually paid on PesaPal's page (they can
+    // switch there), so the receipt shows that rather than what they first
+    // picked in the app.
+    res.json({ ok: true, data: { id: p.id, status: p.status, amount_ugx: p.amount_ugx, wash_id: p.wash_id, paid_with: p.provider_method || null } });
   } catch (err) {
     next(err);
   }
@@ -179,6 +202,17 @@ publicPaymentRouter.get('/return', async (req: Request, res: Response) => {
       else if (p?.status === 'failed') message = 'The payment did not go through. Go back to the app to try again.';
     }
   } catch { /* informational page; the app polls for the real status */ }
+
+  // Paid from the phone app: hand straight back to it. The in-app browser
+  // is waiting for exactly this link, closes, and the app checks the status
+  // itself — nothing in the link is trusted. The page below stays as the
+  // fallback for the website and for a browser that won't follow the link.
+  const app = String(req.query.app || '');
+  if (APP_RETURN.test(app)) {
+    const sep = app.includes('?') ? '&' : '?';
+    res.redirect(302, `${app}${sep}ref=${encodeURIComponent(ref)}`);
+    return;
+  }
   res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>92 CarWash</title>
 <style>body{font-family:system-ui,sans-serif;background:#F3F2FA;color:#121628;display:grid;place-items:center;min-height:100vh;margin:0}
 .c{background:#fff;border-radius:20px;padding:32px 28px;max-width:360px;text-align:center;box-shadow:0 8px 28px rgba(60,30,150,.12)}

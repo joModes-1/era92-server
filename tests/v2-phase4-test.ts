@@ -220,7 +220,9 @@ async function main() {
     const first = await verifyOnce();
     check('first sign-in creates the account and says so', first.res?.data?.is_new === true, JSON.stringify(first.res).slice(0, 200));
     const me = await (await fetch(BASE + '/me', { headers: { Authorization: `Bearer ${first.res?.data?.access_token}` } })).json() as any;
-    check('new client given the placeholder name, never asked', me?.data?.full_name === PLACEHOLDER_NAME, JSON.stringify(me?.data?.full_name));
+    // No lookup configured: a neutral name is stored and the app is told to
+    // ask for the real one — never a made-up person's name.
+    check('new client stored as "Customer" and asked for a name', me?.data?.full_name === 'Customer' && first.res?.data?.name_needed === true, JSON.stringify({ name: me?.data?.full_name, needed: first.res?.data?.name_needed }));
 
     // Signing in again must not rename them, nor call them new.
     const second = await verifyOnce();

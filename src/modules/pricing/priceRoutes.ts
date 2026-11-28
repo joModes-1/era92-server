@@ -162,7 +162,7 @@ router.get('/effective', requireRole('orgadmin', 'manager', 'worker'), async (re
     const vehicleClasses = await pool.query(vcQuery, vcParams);
 
     const services = await pool.query(
-      `SELECT id, name FROM services
+      `SELECT id, name, description, is_default, earns_point, client_points_awarded, worker_points_awarded FROM services
        WHERE org_id = $1 AND active AND (branch_id IS NULL OR branch_id = $2)
        ORDER BY name`,
       [orgId, branchId]
@@ -195,6 +195,12 @@ router.get('/effective', requireRole('orgadmin', 'manager', 'worker'), async (re
           name: svc.name,
           price_ugx: price ? Number(price.price_ugx) : null,
           has_price: !!price,
+          // For the worker's walk-in screens: what the wash says, and the
+          // points the client and the worker would earn on it.
+          description: svc.description || null,
+          is_default: !!svc.is_default,
+          client_points: svc.earns_point ? Number(svc.client_points_awarded || 0) : 0,
+          worker_points: Number(svc.worker_points_awarded || 0),
         };
       }),
     }));

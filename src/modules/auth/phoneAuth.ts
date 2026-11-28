@@ -6,8 +6,12 @@ import { getPool } from '@/db';
 import { signAccessToken, signRefreshToken } from '@/utils/jwt';
 import { createAppError } from '@/middleware/errorHandler';
 import { sendOtpSms, normalizeUgPhone, displayUgPhone } from '@/utils/sms';
-import { newClientName, generatedName } from '@/modules/nameLookup';
+import { newClientName } from '@/modules/nameLookup';
+
+/** Stored for a new client until they give their name. Never a fake person. */
+const NEUTRAL_NAME = 'Customer';
 import { getEnv } from '@/config';
+import rateLimit from 'express-rate-limit';
 
 const router = Router();
 
@@ -44,39 +48,87 @@ const otpRateLimits = new Map<string, { count: number; windowStart: number }>();
  * sending an SMS), so the limit rides on the same switch. Production never
  * sets TEST_MODE, so the real limit there is unchanged.
  */
-function otpRateLimit(): number {
-  return getEnv().TEST_MODE ? 1000 : OTP_RATE_LIMIT;
+function otpRateLimit(testWay: boolean): number {
+  return testWay ? 1000 : OTP_RATE_LIMIT;
 }
 
-function checkOtpRateLimit(phone: string): void {
+/**
+ * Whether a number gets the test way (code in the response, no SMS, no
+ * limits). With TEST_MODE_SCOPE=staff that is only staff and platform
+ * numbers, so a client on a server that is being tested still gets a real,
+ * rate-limited SMS and the response gives nothing away.
+ */
+function usesTestWay(isStaffOrPlatform: boolean): boolean {
+  const env = getEnv();
+  return env.TEST_MODE && (env.TEST_MODE_SCOPE === 'all' || isStaffOrPlatform);
+}
+
+function checkOtpRateLimit(phone: string, testWay: boolean): void {
   const now = Date.now();
   const record = otpRateLimits.get(phone);
   if (!record || now - record.windowStart > OTP_RATE_WINDOW) {
     otpRateLimits.set(phone, { count: 1, windowStart: now });
     return;
   }
-  if (record.count >= otpRateLimit()) {
+  if (record.count >= otpRateLimit(testWay)) {
     throw createAppError(429, 'OTP_RATE_LIMITED', 'Too many requests. Try again later.');
   }
   record.count++;
 }
 
-function generateOtp(): string {
-  let code = '';
-  for (let i = 0; i < 4; i++) code += Math.floor(Math.random() * 10).toString();
-  return code;
+/**
+ * The fixed code for an App Store / Play reviewer's number, or null for
+ * everyone else. See REVIEW_PHONES in config.
+ */
+function reviewCodeFor(phone: string): string | null {
+  const env = getEnv();
+  if (!env.REVIEW_OTP || !env.REVIEW_PHONES) return null;
+  const listed = env.REVIEW_PHONES.split(',')
+    .map((p) => normalizeUgPhone(p.trim()))
+    .filter(Boolean);
+  return listed.includes(phone) ? env.REVIEW_OTP : null;
 }
+
+// crypto, not Math.random: a sign-in code must not be predictable.
+function generateOtp(): string {
+  return crypto.randomInt(0, 10000).toString().padStart(4, '0');
+}
+
+/**
+ * Per-IP limits, on top of the per-phone one: without them one machine
+ * could walk through many numbers, or hammer /verify. Off in TEST_MODE,
+ * where the suites sign in hundreds of times from one address — but only
+ * with TEST_MODE_SCOPE=all: with 'staff', clients get real SMS, and a
+ * limit per address is what stops a flood of texts to other people's phones.
+ */
+const ipLimit = (max: number) => rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max,
+  standardHeaders: true,
+  legacyHeaders: false,
+  // Behind nginx without a forwarded address every request looks like it
+  // comes from 127.0.0.1, and one shared limit would lock out everyone.
+  // Better no per-IP limit than that; the per-phone limit still applies.
+  skip: (req) => (getEnv().TEST_MODE && getEnv().TEST_MODE_SCOPE === 'all') || /^(::ffff:)?127\.0\.0\.1$|^::1$/.test(req.ip || ''),
+  validate: { trustProxy: false, xForwardedForHeader: false },
+  handler: (_req, _res, next) => next(createAppError(429, 'RATE_LIMITED', 'Too many tries. Wait a few minutes and try again.')),
+});
+// Generous on purpose: Ugandan mobile networks put many phones behind one
+// address (carrier NAT), and a branch's staff share its Wi-Fi at shift start.
+// These stop one machine walking through numbers, not a busy branch.
+const startLimiter = ipLimit(30);
+const verifyLimiter = ipLimit(60);
 
 const startSchema = z.object({ phone: z.string().min(9).max(20) });
 
 /**
  * POST /auth/phone/start
  * Sends a code. Same shape whether the number is staff, client, or new, so
- * the response cannot be used to fingerprint who has an account — except
- * for `role`, which the app needs to decide whether to show the name step,
- * and which reveals only "does an account exist", not who it belongs to.
+ * the response cannot be used to find out who has an account or what role
+ * they hold. (`role` and `is_new` are added in TEST_MODE only, for the
+ * test suites.)
  */
-router.post('/start', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/start', startLimiter, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const data = startSchema.parse(req.body);
     const phone = normalizeUgPhone(data.phone);
@@ -86,20 +138,10 @@ router.post('/start', async (req: Request, res: Response, next: NextFunction) =>
     }
 
     const pool = getPool();
-    checkOtpRateLimit(phone);
+    const reviewCode = reviewCodeFor(phone);
 
-    const otpCode = generateOtp();
-    const otpHash = await argon2.hash(otpCode);
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
-
-    await pool.query(
-      `INSERT INTO otp_codes (phone, code_hash, purpose, expires_at)
-       VALUES ($1, $2, 'phone_login', $3)`,
-      [phone, otpHash, expiresAt]
-    );
-
-    const sms = await sendOtpSms(phone, otpCode);
-
+    // Who owns this number, looked up BEFORE anything is sent or counted: it
+    // decides whether the number gets the test way or the real path.
     const platform = await pool.query(
       `SELECT id FROM platform_admins WHERE phone = $1 AND status = 'active' LIMIT 1`,
       [phone]
@@ -116,8 +158,31 @@ router.post('/start', async (req: Request, res: Response, next: NextFunction) =>
 
     const client = isPlatform || isStaff
       ? { rows: [] as any[] }
-      : await pool.query(`SELECT id FROM clients WHERE phone = $1 LIMIT 1`, [phone]);
+      : await pool.query(`SELECT id FROM clients WHERE phone = $1 ORDER BY phone_verified DESC, created_at ASC LIMIT 1`, [phone]);
     const isExistingClient = !isPlatform && !isStaff && client.rows.length > 0;
+
+    const testWay = usesTestWay(isPlatform || isStaff);
+
+    // Reviewers sign in and out many times; their code costs no SMS.
+    if (!reviewCode) checkOtpRateLimit(phone, testWay);
+
+    const otpCode = reviewCode ?? generateOtp();
+    const otpHash = await argon2.hash(otpCode);
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+    await pool.query(
+      `INSERT INTO otp_codes (phone, code_hash, purpose, expires_at)
+       VALUES ($1, $2, 'phone_login', $3)`,
+      [phone, otpHash, expiresAt]
+    );
+
+    // A reviewer's number is never texted: the code is in the review notes.
+    // With TEST_MODE_SCOPE=staff, a staff number is not texted either — the
+    // code comes back in the response, and the number may belong to a real
+    // person who should not get a text (or cost one) for a test account.
+    const sms = reviewCode ? { sent: true } as { sent: boolean; error?: string }
+      : (testWay && getEnv().TEST_MODE_SCOPE === 'staff') ? { sent: false } as { sent: boolean; error?: string }
+      : await sendOtpSms(phone, otpCode);
 
     res.json({
       ok: true,
@@ -127,15 +192,22 @@ router.post('/start', async (req: Request, res: Response, next: NextFunction) =>
         // Tells the app whether to show the "your name" step next, and
         // what kind of account this code will sign in to. null means
         // "nobody has this number yet" — the only case that asks for a name.
-        is_new: !isPlatform && !isStaff && !isExistingClient,
-        role: isPlatform ? 'sysadmin' : isStaff ? staff.rows[0].role : isExistingClient ? 'client' : null,
+        // Whether the number has an account, and which role, is only for
+        // the test suites. In production it would let anyone look up who is
+        // an admin or a manager by number; the app reads both from /verify.
+        ...(testWay ? {
+          is_new: !isPlatform && !isStaff && !isExistingClient,
+          role: isPlatform ? 'sysadmin' : isStaff ? staff.rows[0].role : isExistingClient ? 'client' : null,
+        } : {}),
         sent: sms.sent,
-        ...(sms.sent ? {} : { delivery_error: sms.error }),
+        // The gateway's own error text ("auth rejected", account details)
+        // is for our logs, not the customer; the app shows its own message.
+        ...(sms.sent ? {} : { delivery_error: 'SMS_NOT_SENT' }),
         // Sandbox never reaches a real handset, so without this there would
-        // be no way to actually get the code during testing. Also on
-        // outside production, same as before.
-        ...(getEnv().TEST_MODE || process.env.NODE_ENV !== 'production'
-          ? { otp_code: otpCode } : {}),
+        // be no way to actually get the code during testing. TEST_MODE
+        // only: handing the code back lets anyone sign in as any number,
+        // so a public server must run with TEST_MODE off.
+        ...(testWay && !reviewCode ? { otp_code: otpCode } : {}),
       },
     });
   } catch (err) {
@@ -156,7 +228,7 @@ const verifySchema = z.object({
  * Checks the code, then routes to whichever identity actually owns the
  * number: staff, an existing client, or (only then) a newly created one.
  */
-router.post('/verify', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/verify', verifyLimiter, async (req: Request, res: Response, next: NextFunction) => {
   const pool = getPool();
   const conn = await pool.connect();
   try {
@@ -184,13 +256,19 @@ router.post('/verify', async (req: Request, res: Response, next: NextFunction) =
       next(createAppError(400, 'OTP_EXPIRED', 'That code has expired. Request a new one.'));
       return;
     }
-    if (otp.attempts >= 5) {
+    // Count the try BEFORE checking it, in one conditional update: checking
+    // first let many guesses sent at once all pass the 'attempts < 5' test
+    // before any of them was counted.
+    const counted = await conn.query(
+      'UPDATE otp_codes SET attempts = attempts + 1 WHERE id = $1 AND attempts < 5 RETURNING id',
+      [otp.id]
+    );
+    if (counted.rows.length === 0) {
       next(createAppError(429, 'OTP_TOO_MANY_ATTEMPTS', 'Too many tries. Request a new code.'));
       return;
     }
     const valid = await argon2.verify(otp.code_hash, data.code);
     if (!valid) {
-      await conn.query('UPDATE otp_codes SET attempts = attempts + 1 WHERE id = $1', [otp.id]);
       next(createAppError(400, 'OTP_INVALID', 'That code is not right.'));
       return;
     }
@@ -202,6 +280,11 @@ router.post('/verify', async (req: Request, res: Response, next: NextFunction) =
     // it can take seconds, and a transaction must not sit open on a
     // phone company's API.
     let lookedUpName: string | null = null;
+    // True when no real name was found: the stored name is the neutral
+    // NEUTRAL_NAME and the app asks the person for theirs before going in.
+    // A made-up name (a placeholder person, or user###) shown back to a new
+    // customer read as a bug — and store review flags it.
+    let nameNeeded = false;
     if (!data.full_name?.trim()) {
       const known = await conn.query(
         `SELECT 1 FROM platform_admins WHERE phone = $1
@@ -212,7 +295,8 @@ router.post('/verify', async (req: Request, res: Response, next: NextFunction) =
       );
       if (known.rows.length === 0) {
         const result = await newClientName(phone);
-        lookedUpName = result.name;
+        nameNeeded = result.source === 'placeholder' || result.source === 'generated';
+        lookedUpName = nameNeeded ? NEUTRAL_NAME : result.name;
         console.log(`[NAME] new client name from ${result.source}`, result.attempts);
       }
     }
@@ -328,12 +412,19 @@ router.post('/verify', async (req: Request, res: Response, next: NextFunction) =
 
     // ── Otherwise, a client — existing or new ────────────────────────
     let row = (await conn.query(
-      `SELECT id, org_id, full_name FROM clients WHERE phone = $1 LIMIT 1`,
+      `SELECT id, org_id, full_name, phone_verified FROM clients WHERE phone = $1
+       ORDER BY phone_verified DESC, created_at ASC LIMIT 1`,
       [phone]
     )).rows[0];
     // Told to the app so it can show the new account (and the name it was
     // given) before going in; a returning client goes straight to home.
-    const isNew = !row;
+    //
+    // A walk-in profile counts as new on its first sign-in: a worker made
+    // it at the bay from the number alone (phone_verified false, name
+    // "Customer"), so this is the person's first time in the app — they
+    // see their account, with the points already on it, and give a name.
+    const isNew = !row || !row.phone_verified;
+    if (row && !row.phone_verified && row.full_name === NEUTRAL_NAME) nameNeeded = true;
 
     if (!row) {
       // Which organisation does a brand-new customer belong to?
@@ -363,7 +454,8 @@ router.post('/verify', async (req: Request, res: Response, next: NextFunction) =
       // Looked up before the transaction (see above). The generated
       // fallback covers the one case it wasn't: the number was claimed by
       // someone else between that check and here.
-      const resolvedName = data.full_name?.trim() || lookedUpName || generatedName();
+      const resolvedName = data.full_name?.trim() || lookedUpName || NEUTRAL_NAME;
+      if (resolvedName === NEUTRAL_NAME) nameNeeded = true;
 
       row = (await conn.query(
         `INSERT INTO clients
@@ -396,6 +488,8 @@ router.post('/verify', async (req: Request, res: Response, next: NextFunction) =
       data: {
         account_type: 'client',
         is_new: isNew,
+        // Ask for their name (see nameNeeded above). Only for a new account.
+        name_needed: isNew && nameNeeded,
         access_token: accessToken,
         refresh_token: refreshToken,
         full_name: row.full_name,

@@ -34,6 +34,24 @@ const envSchema = z.object({
   TEST_MODE: z.enum(['true', 'false', '1', '0', '']).default('false')
     .transform((v) => v === 'true' || v === '1'),
 
+  // Who TEST_MODE applies to.
+  //  'all'   (default) every number — what the test suites need.
+  //  'staff' only staff and platform-admin numbers: they get the code back in
+  //          the response, no SMS, no rate limits. A client number always
+  //          takes the real path — a real SMS, the real limits, and nothing
+  //          in the response that gives away the code or whether the number
+  //          has an account. For testing on real phones while the staff are
+  //          still seeded test accounts. Has no effect unless TEST_MODE is on.
+  TEST_MODE_SCOPE: z.enum(['all', 'staff']).default('all'),
+
+  // App Store / Play review access. Reviewers are outside Uganda and can't
+  // receive our SMS, so these numbers (comma-separated, any form
+  // normalizeUgPhone accepts) sign in with the fixed REVIEW_OTP instead of
+  // a texted code. Only these numbers — every other number still needs a
+  // real code. Leave both unset to turn review access off.
+  REVIEW_PHONES: z.string().optional(),
+  REVIEW_OTP: z.string().regex(/^\d{4}$/).optional(),
+
   // PesaPal 3.0, for collecting mobile money and card payments from clients.
   // Credentials live only in the environment, never in the repo. PESAPAL_ENV
   // picks the endpoint: sandbox moves no real money. PUBLIC_API_URL is this

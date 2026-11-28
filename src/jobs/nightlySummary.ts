@@ -5,13 +5,14 @@
 
 import { getPool } from '@/db';
 import { notify } from '@/modules/notify';
+import { localDay } from '@/utils/localDay';
 
 export async function runNightlySummary(): Promise<void> {
   const pool = getPool();
 
   try {
     // Get yesterday's date
-    const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+    const yesterday = localDay(-1);
 
     // Get managers with their branch summaries
     // Every placeholder is $1: this referenced $2 while passing a single

@@ -51,6 +51,21 @@ router.post('/refresh', async (req: Request, res: Response, next: NextFunction) 
       return;
     }
 
+    // A deleted or suspended account must not keep a session alive by
+    // refreshing. Access tokens are short-lived, so this ends it within one
+    // access-token lifetime.
+    const ownerTable = { platform: 'platform_admins', staff: 'staff_users', client: 'clients' }[
+      result.rows[0].owner_type as 'platform' | 'staff' | 'client'
+    ];
+    if (ownerTable) {
+      const owner = await pool.query(`SELECT status FROM ${ownerTable} WHERE id = $1`, [result.rows[0].owner_id]);
+      if (!owner.rows[0] || owner.rows[0].status !== 'active') {
+        await pool.query('UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1', [result.rows[0].id]);
+        next(createAppError(401, 'INVALID_TOKEN', 'This account is no longer active'));
+        return;
+      }
+    }
+
     // Check if org is suspended (for staff tokens)
     if (payload.type === 'staff' && payload.org_id) {
       const orgResult = await pool.query(

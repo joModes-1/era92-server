@@ -42,6 +42,11 @@ export function displayUgPhone(e164: string): string {
   return `0${n.slice(0, 2)} ${n.slice(2, 5)} ${n.slice(5)}`;
 }
 
+/** +256706***418 — enough to tell numbers apart in the logs, not to read them. */
+export function maskPhone(e164: string): string {
+  return e164.length > 8 ? `${e164.slice(0, 7)}***${e164.slice(-3)}` : '***';
+}
+
 export interface SmsResult {
   sent: boolean;
   messageId?: string;
@@ -133,7 +138,7 @@ export async function sendSms(to: string, message: string): Promise<SmsResult> {
 
       const recipient = body?.SMSMessageData?.Recipients?.[0];
       if (recipient?.status === 'Success') {
-        logger.info(`[SMS] Sent to ${phone} (${recipient.cost})`);
+        logger.info(`[SMS] Sent to ${maskPhone(phone)} (${recipient.cost})`);
         return { sent: true, messageId: recipient.messageId, cost: recipient.cost };
       }
 
@@ -154,7 +159,7 @@ export async function sendSms(to: string, message: string): Promise<SmsResult> {
     }
   }
 
-  logger.error(`[SMS] Failed to ${phone}: ${lastError}`);
+  logger.error(`[SMS] Failed to ${maskPhone(phone)}: ${lastError}`);
   return { sent: false, error: lastError };
 }
 

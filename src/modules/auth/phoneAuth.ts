@@ -180,8 +180,9 @@ router.post('/start', startLimiter, async (req: Request, res: Response, next: Ne
     // With TEST_MODE_SCOPE=staff, a staff number is not texted either — the
     // code comes back in the response, and the number may belong to a real
     // person who should not get a text (or cost one) for a test account.
-    const sms = reviewCode ? { sent: true } as { sent: boolean; error?: string }
-      : (testWay && getEnv().TEST_MODE_SCOPE === 'staff') ? { sent: false } as { sent: boolean; error?: string }
+    // (With TEST_MODE_SCOPE=all, sendSms itself refuses a live send.)
+    const sms: { sent: boolean; error?: string; skipped?: boolean } = reviewCode ? { sent: true }
+      : (testWay && getEnv().TEST_MODE_SCOPE === 'staff') ? { sent: false, skipped: true }
       : await sendOtpSms(phone, otpCode);
 
     res.json({
@@ -202,7 +203,9 @@ router.post('/start', startLimiter, async (req: Request, res: Response, next: Ne
         sent: sms.sent,
         // The gateway's own error text ("auth rejected", account details)
         // is for our logs, not the customer; the app shows its own message.
-        ...(sms.sent ? {} : { delivery_error: 'SMS_NOT_SENT' }),
+        // A send skipped on purpose (test way) is not a delivery failure.
+        ...(sms.sent || sms.skipped ? {} : { delivery_error: 'SMS_NOT_SENT' }),
+        ...(testWay && sms.skipped ? { sms_skipped: true } : {}),
         // Sandbox never reaches a real handset, so without this there would
         // be no way to actually get the code during testing. TEST_MODE
         // only: handing the code back lets anyone sign in as any number,

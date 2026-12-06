@@ -27,10 +27,13 @@ const envSchema = z.object({
   AFRICASTALKING: z.string().optional(),
 
   // Set true while testing signup/login flows without spending real SMS
-  // credit. With this on, sendOtpSms talks to the sandbox endpoint and the
-  // OTP is always returned in the API response — sandbox never actually
-  // delivers to a handset, so without this, "the code arrived" would have
-  // no way to happen at all.
+  // credit. The OTP is returned in the API response, and with the default
+  // scope ('all') no live SMS is sent at all — sendSms refuses it. (An older
+  // version of this comment said test mode used the sandbox endpoint; it
+  // never did: only the username "sandbox" does, so test mode with the real
+  // account silently texted real numbers and spent real credit.) A server
+  // pointed at the sandbox account still sends to the sandbox, which never
+  // reaches a handset.
   TEST_MODE: z.enum(['true', 'false', '1', '0', '']).default('false')
     .transform((v) => v === 'true' || v === '1'),
 
@@ -52,13 +55,32 @@ const envSchema = z.object({
   REVIEW_PHONES: z.string().optional(),
   REVIEW_OTP: z.string().regex(/^\d{4}$/).optional(),
 
-  // PesaPal 3.0, for collecting mobile money and card payments from clients.
-  // Credentials live only in the environment, never in the repo. PESAPAL_ENV
-  // picks the endpoint: sandbox moves no real money. PUBLIC_API_URL is this
-  // API's public https address — PesaPal calls the IPN and return URLs on it.
-  PESAPAL_CONSUMER_KEY: z.string().optional(),
-  PESAPAL_CONSUMER_SECRET: z.string().optional(),
-  PESAPAL_ENV: z.enum(['sandbox', 'live']).default('sandbox'),
+  // Flutterwave API v4, for collecting mobile money (MTN / Airtel Uganda) from
+  // clients. Credentials live only in the environment, never in the repo.
+  //  FLW_CLIENT_ID / FLW_CLIENT_SECRET   the v4 API keys (OAuth client
+  //                                      credentials) from the dashboard.
+  //                                      Both unset = online payment off; the
+  //                                      app then offers cash only.
+  //  FLW_ENV                             sandbox (no real money) or live.
+  //  FLW_WEBHOOK_SECRET_HASH             the secret hash set under Settings →
+  //                                      Webhooks; signs every webhook.
+  //  FLW_BASE_URL / FLW_TOKEN_URL        override the documented endpoints
+  //                                      (only if Flutterwave tells you to).
+  //  FLW_SCENARIO_KEY                    sandbox only: X-Scenario-Key, e.g.
+  //                                      scenario:auth_redirect.
+  //  FLW_CUSTOMER_EMAIL                  the email sent with each charge (the
+  //                                      API requires one; customers sign up
+  //                                      by phone, so it is Era92's).
+  // PUBLIC_API_URL is this API's public https address: Flutterwave's webhook
+  // and the customer's return page are on it.
+  FLW_CLIENT_ID: z.string().optional(),
+  FLW_CLIENT_SECRET: z.string().optional(),
+  FLW_ENV: z.enum(['sandbox', 'live']).default('sandbox'),
+  FLW_WEBHOOK_SECRET_HASH: z.string().optional(),
+  FLW_BASE_URL: z.string().optional(),
+  FLW_TOKEN_URL: z.string().optional(),
+  FLW_SCENARIO_KEY: z.string().optional(),
+  FLW_CUSTOMER_EMAIL: z.string().email().optional(),
   PUBLIC_API_URL: z.string().optional(),
 
   // Name lookup by phone (modules/nameLookup): a new client's registered

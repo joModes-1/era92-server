@@ -52,6 +52,21 @@ export interface SmsResult {
   messageId?: string;
   cost?: string;
   error?: string;
+  /** True when nothing was sent on purpose (test mode), as opposed to a send that failed. */
+  skipped?: boolean;
+}
+
+/**
+ * Test mode for everyone (TEST_MODE on, scope 'all') must never spend a real
+ * text. The code is handed back in the response anyway, so a live send was
+ * pure cost: every sign-in in a test run texted a real number and nobody
+ * could see it happening, because the test passed. The sandbox account is
+ * harmless and stays allowed, so a server pointed at it still behaves like
+ * a real one.
+ */
+function liveSendBlockedByTestMode(username: string): boolean {
+  const env = getEnv();
+  return env.TEST_MODE && env.TEST_MODE_SCOPE === 'all' && username !== 'sandbox';
 }
 
 function credentials(): { username: string; apiKey: string } | null {
@@ -85,6 +100,11 @@ export async function sendSms(to: string, message: string): Promise<SmsResult> {
   const phone = normalizeUgPhone(to);
   if (!phone) {
     return { sent: false, error: `Unrecognised phone number: ${to}` };
+  }
+
+  if (liveSendBlockedByTestMode(creds.username)) {
+    logger.info(`[SMS] TEST_MODE: not sending to ${maskPhone(phone)}`);
+    return { sent: false, skipped: true, error: 'TEST_MODE: live SMS not sent' };
   }
 
   // Sandbox is Africa's Talking' own test environment, reached through a

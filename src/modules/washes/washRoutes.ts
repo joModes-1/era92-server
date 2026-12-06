@@ -991,7 +991,7 @@ async function settleWash(
     const settleVerified = opts.payTokenConsumed;
     const paymentMethod = wash.is_redemption ? 'free'
       : fullyCoveredByPoints ? 'points'
-      // A wash paid online through PesaPal settles as that mobile-money
+      // A wash paid online (Flutterwave) settles as that mobile-money
       // payment, whatever the caller sent: the money is already in.
       : (wash.paid_online_at ? wash.online_payment_method : (opts.paymentMethod || 'cash'));
 

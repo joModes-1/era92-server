@@ -53,6 +53,7 @@ async function main() {
   check('code is in the response', /^\d{4}$/.test(s.body?.data?.otp_code || ''));
   check('role is in the response', s.body?.data?.role === 'worker', String(s.body?.data?.role));
   check('nobody is texted', s.body?.data?.sent === false);
+  check('and it says that was on purpose, not a failure', s.body?.data?.sms_skipped === true && s.body?.data?.delivery_error === undefined);
   const v = await post('/auth/phone/verify', { phone: STAFF, code: s.body?.data?.otp_code });
   check('the code signs in', v.status === 200 && !!v.body?.data?.access_token, `status ${v.status}`);
 

@@ -61,7 +61,13 @@ app.set('trust proxy', 1);
 // Middleware
 app.use(helmet());
 app.use(cors({ origin: process.env.CORS_ORIGIN || '*' }));
-app.use(express.json());
+// The exact bytes are kept for the payment webhook only: its signature is an
+// HMAC of the raw body, which re-serialising the parsed JSON would not match.
+app.use(express.json({
+  verify: (req, _res, buf) => {
+    if ((req as any).originalUrl?.startsWith('/api/v1/payments/webhook')) (req as any).rawBody = Buffer.from(buf);
+  },
+}));
 
 // Request ID middleware
 app.use((req: Request, _res: Response, next: NextFunction) => {
@@ -81,9 +87,9 @@ app.use('/api/v1/auth/platform', platformAuthRouter);
 app.use('/api/v1/auth/staff', staffAuthRouter);
 app.use('/api/v1/auth/client', clientAuthRouter);
 app.use('/api/v1/auth/phone', phoneAuthRouter);
-// PesaPal and the customer's browser call these, so no sign-in. They must sit
-// above the authenticated /api/v1 routers below; the IPN verifies everything
-// against PesaPal itself.
+// Flutterwave (webhook) and the customer's browser (return page) call these,
+// so no sign-in. They must sit above the authenticated /api/v1 routers below;
+// the webhook is signed, and every outcome is re-checked with Flutterwave.
 app.use('/api/v1/payments', publicPaymentRouter);
 
 // Global auth + password-changed check for all protected routes

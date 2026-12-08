@@ -26,6 +26,16 @@ const envSchema = z.object({
   AFRICASTALKING_USERNAME: z.string().optional(),
   AFRICASTALKING: z.string().optional(),
 
+  // Which SMS gateway sends the codes. 'africastalking' (the default, so an
+  // existing server keeps working untouched) or 'yoola'. Only the chosen
+  // provider's credentials are read; the other's can be commented out.
+  SMS_PROVIDER: z.enum(['africastalking', 'yoola']).default('africastalking'),
+  // Yoola SMS (yoolasms.com), used when SMS_PROVIDER=yoola. The key lives
+  // only in the environment. YOOLA_BASE_URL overrides the documented
+  // https://yoolasms.com/api/v1.
+  YOOLA_API_KEY: z.string().optional(),
+  YOOLA_BASE_URL: z.string().optional(),
+
   // Set true while testing signup/login flows without spending real SMS
   // credit. The OTP is returned in the API response, and with the default
   // scope ('all') no live SMS is sent at all — sendSms refuses it. (An older

@@ -64,9 +64,13 @@ export interface SmsResult {
  * harmless and stays allowed, so a server pointed at it still behaves like
  * a real one.
  */
-function liveSendBlockedByTestMode(username: string): boolean {
+function liveSendBlockedByTestMode(isSandbox: boolean): boolean {
   const env = getEnv();
-  return env.TEST_MODE && env.TEST_MODE_SCOPE === 'all' && username !== 'sandbox';
+  return env.TEST_MODE && env.TEST_MODE_SCOPE === 'all' && !isSandbox;
+}
+
+function yoolaKey(): string | null {
+  return getEnv().YOOLA_API_KEY || null;
 }
 
 function credentials(): { username: string; apiKey: string } | null {
@@ -79,7 +83,64 @@ function credentials(): { username: string; apiKey: string } | null {
 
 /** Is SMS configured at all? Lets callers fall back rather than guess. */
 export function smsEnabled(): boolean {
-  return credentials() !== null;
+  return getEnv().SMS_PROVIDER === 'yoola' ? yoolaKey() !== null : credentials() !== null;
+}
+
+/**
+ * Sends one message through Yoola SMS: POST {base}/send_sms with a JSON body
+ * of api_key, phone (digits, no +) and message. Same contract as the
+ * Africa's Talking path: never throws, time-boxed because sign-in waits on
+ * it, and a failure comes back as a result object.
+ */
+async function sendViaYoola(phone: string, message: string, apiKey: string): Promise<SmsResult> {
+  const base = (getEnv().YOOLA_BASE_URL || 'https://yoolasms.com/api/v1').replace(/\/+$/, '');
+  const MAX_ATTEMPTS = 2;
+  const deadline = Date.now() + 10000;
+  let lastError = 'unknown error';
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) { lastError = lastError === 'unknown error' ? 'timed out' : lastError; break; }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), Math.min(8000, remaining));
+    try {
+      const res = await fetch(`${base}/send_sms`, {
+        signal: ctrl.signal,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ api_key: apiKey, phone: phone.replace(/^\+/, ''), message }),
+      });
+      const text = await res.text();
+      let body: any;
+      try { body = JSON.parse(text); } catch { body = null; }
+
+      if (res.ok && body?.status === 'success') {
+        const messageId = body?.message_id ?? body?.data?.message_id ?? body?.messages?.[0]?.message_id;
+        logger.info(`[SMS] Sent via Yoola to ${maskPhone(phone)}`);
+        return { sent: true, messageId: messageId != null ? String(messageId) : undefined };
+      }
+
+      // A named refusal (no credits, bad number, bad key): retrying will not
+      // change it. A 5xx is the gateway's own trouble and is worth one more go.
+      lastError = body?.message || body?.error || `HTTP ${res.status}`;
+      if (res.status >= 500 && attempt < MAX_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
+      }
+      break;
+    } catch (e: any) {
+      lastError = e?.name === 'AbortError' ? 'timed out' : (e?.message || 'network error');
+      if (attempt < MAX_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  logger.error(`[SMS] Yoola failed to ${maskPhone(phone)}: ${lastError}`);
+  return { sent: false, error: lastError };
 }
 
 /**
@@ -91,6 +152,22 @@ export function smsEnabled(): boolean {
  * three would vanish with no error the user could act on.
  */
 export async function sendSms(to: string, message: string): Promise<SmsResult> {
+  if (getEnv().SMS_PROVIDER === 'yoola') {
+    const key = yoolaKey();
+    if (!key) {
+      logger.warn('[SMS] Yoola selected but YOOLA_API_KEY is not set — skipping send');
+      return { sent: false, error: 'SMS not configured' };
+    }
+    const yPhone = normalizeUgPhone(to);
+    if (!yPhone) return { sent: false, error: `Unrecognised phone number: ${to}` };
+    // Yoola has no sandbox, so test mode for everyone never reaches it.
+    if (liveSendBlockedByTestMode(false)) {
+      logger.info(`[SMS] TEST_MODE: not sending to ${maskPhone(yPhone)}`);
+      return { sent: false, skipped: true, error: 'TEST_MODE: live SMS not sent' };
+    }
+    return sendViaYoola(yPhone, message, key);
+  }
+
   const creds = credentials();
   if (!creds) {
     logger.warn('[SMS] Not configured — skipping send');
@@ -102,7 +179,7 @@ export async function sendSms(to: string, message: string): Promise<SmsResult> {
     return { sent: false, error: `Unrecognised phone number: ${to}` };
   }
 
-  if (liveSendBlockedByTestMode(creds.username)) {
+  if (liveSendBlockedByTestMode(creds.username === 'sandbox')) {
     logger.info(`[SMS] TEST_MODE: not sending to ${maskPhone(phone)}`);
     return { sent: false, skipped: true, error: 'TEST_MODE: live SMS not sent' };
   }

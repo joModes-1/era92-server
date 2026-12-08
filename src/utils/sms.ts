@@ -187,6 +187,6 @@ export async function sendSms(to: string, message: string): Promise<SmsResult> {
 export async function sendOtpSms(phone: string, code: string): Promise<SmsResult> {
   return sendSms(
     phone,
-    `${code} is your Era92 Carwash verification code. It expires in 10 minutes. Do not share it with anyone.`
+    `${code} is your era92 Carwash verification code. It expires in 10 minutes. Do not share it with anyone.`
   );
 }

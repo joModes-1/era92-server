@@ -862,7 +862,7 @@ async function sendWalkInReceipt(
     const balance = points?.account?.balance;
     // Kept under 160 characters: a longer text is billed as two.
     const text =
-      `92 CarWash: UGX ${Number(amountUgx).toLocaleString('en-US')} paid` +
+      `Era92 Carwash: UGX ${Number(amountUgx).toLocaleString('en-US')} paid` +
       `${wash.plate ? ` for ${wash.plate}` : ''}. Receipt ${receiptNo}.` +
       (earned > 0
         ? ` +${earned} points${balance != null ? ` (total ${balance})` : ''}. Get our app on this number to use them.`

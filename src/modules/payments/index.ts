@@ -316,12 +316,12 @@ publicPaymentRouter.post('/webhook', async (req: Request, res: Response) => {
 
 publicPaymentRouter.get('/return', async (req: Request, res: Response) => {
   const ref = String(req.query.ref || '');
-  let message = 'Thank you. You can close this page and go back to the 92 CarWash app.';
+  let message = 'Thank you. You can close this page and go back to the Era92 Carwash app.';
   try {
     const row = await getPool().query(`SELECT id FROM payments WHERE merchant_reference = $1`, [ref]);
     if (row.rows[0]) {
       const p = await refreshPayment(row.rows[0].id);
-      if (p?.status === 'succeeded') message = 'Payment received. Go back to the 92 CarWash app.';
+      if (p?.status === 'succeeded') message = 'Payment received. Go back to the Era92 Carwash app.';
       else if (p?.status === 'failed') message = 'The payment did not go through. Go back to the app to try again.';
     }
   } catch { /* informational page; the app polls for the real status */ }
@@ -336,9 +336,9 @@ publicPaymentRouter.get('/return', async (req: Request, res: Response) => {
     res.redirect(302, `${app}${sep}ref=${encodeURIComponent(ref)}`);
     return;
   }
-  res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>92 CarWash</title>
+  res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Era92 Carwash</title>
 <style>body{font-family:system-ui,sans-serif;background:#F3F2FA;color:#121628;display:grid;place-items:center;min-height:100vh;margin:0}
 .c{background:#fff;border-radius:20px;padding:32px 28px;max-width:360px;text-align:center;box-shadow:0 8px 28px rgba(60,30,150,.12)}
 h1{font-size:20px;margin:0 0 8px}p{color:#4A5169;line-height:1.5;margin:0}</style></head>
-<body><div class="c"><h1>92 CarWash</h1><p>${message}</p></div></body></html>`);
+<body><div class="c"><h1>Era92 Carwash</h1><p>${message}</p></div></body></html>`);
 });

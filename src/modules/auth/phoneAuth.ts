@@ -58,9 +58,16 @@ function otpRateLimit(testWay: boolean): number {
  * numbers, so a client on a server that is being tested still gets a real,
  * rate-limited SMS and the response gives nothing away.
  */
-function usesTestWay(isStaffOrPlatform: boolean): boolean {
+function usesTestWay(isStaffOrPlatform: boolean, phone: string): boolean {
   const env = getEnv();
-  return env.TEST_MODE && (env.TEST_MODE_SCOPE === 'all' || isStaffOrPlatform);
+  return env.TEST_MODE && (env.TEST_MODE_SCOPE === 'all' || isStaffOrPlatform || isTestPhone(phone));
+}
+
+/** A number listed in TEST_PHONES (exact match, normalised), e.g. the demo client. */
+function isTestPhone(phone: string): boolean {
+  const list = getEnv().TEST_PHONES;
+  if (!list) return false;
+  return list.split(',').map((p) => normalizeUgPhone(p.trim())).filter(Boolean).includes(phone);
 }
 
 function checkOtpRateLimit(phone: string, testWay: boolean): void {
@@ -161,7 +168,7 @@ router.post('/start', startLimiter, async (req: Request, res: Response, next: Ne
       : await pool.query(`SELECT id FROM clients WHERE phone = $1 ORDER BY phone_verified DESC, created_at ASC LIMIT 1`, [phone]);
     const isExistingClient = !isPlatform && !isStaff && client.rows.length > 0;
 
-    const testWay = usesTestWay(isPlatform || isStaff);
+    const testWay = usesTestWay(isPlatform || isStaff, phone);
 
     // Reviewers sign in and out many times; their code costs no SMS.
     if (!reviewCode) checkOtpRateLimit(phone, testWay);

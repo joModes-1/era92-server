@@ -56,6 +56,14 @@ const envSchema = z.object({
   //          has an account. For testing on real phones while the staff are
   //          still seeded test accounts. Has no effect unless TEST_MODE is on.
   TEST_MODE_SCOPE: z.enum(['all', 'staff']).default('all'),
+  // Exact phone numbers (comma-separated, any form normalizeUgPhone accepts)
+  // that ALWAYS get the test way — code returned in the response, no SMS, no
+  // limits — even when they are clients and TEST_MODE_SCOPE is 'staff'. For
+  // the demo/test client accounts, which belong to nobody and so would
+  // otherwise be texted for nothing. An exact list, never a prefix: a prefix
+  // could cover real subscribers, whose sign-in codes would then be exposed.
+  // Has no effect unless TEST_MODE is on.
+  TEST_PHONES: z.string().optional(),
 
   // App Store / Play review access. Reviewers are outside Uganda and can't
   // receive our SMS, so these numbers (comma-separated, any form

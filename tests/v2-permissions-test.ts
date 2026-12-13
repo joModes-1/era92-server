@@ -102,6 +102,10 @@ const AUTH = ['client', 'worker', 'manager', 'orgadmin', 'sysadmin', 'other'];
     // wallet, points, settings
     ['GET', '/wallet/me', STAFF], ['GET', '/wallet', MO], ['GET', `/wallet/${DUMMY}/ledger`, MO],
     ['POST', `/wallet/${DUMMY}/cash-handover`, MO, { amount_ugx: 1 }], ['POST', `/wallet/${DUMMY}/adjust`, O, { amount_ugx: 1, reason: 'xxx' }],
+    // withdrawing: empty bodies stop at validation, so nothing is ever sent
+    ['POST', '/wallet/withdraw', STAFF, {}], ['POST', '/wallet/withdraw/preview', STAFF, {}], ['POST', '/wallet/withdraw/code', STAFF, {}],
+    ['POST', '/wallet/cash/cover', STAFF, {}],
+    ['GET', '/settings/withdrawals', MO], ['PUT', '/settings/withdrawals', O, {}],
     ['GET', '/worker-points/me', STAFF], ['GET', '/worker-points/leaderboard', STAFF], ['POST', '/worker-points/redeem', STAFF, {}],
     ['POST', `/worker-points/${DUMMY}/adjust`, MO, {}], ['GET', '/worker-points/config', MO], ['PUT', '/worker-points/config', O, {}],
     ['GET', '/settings/client-points', MO], ['PUT', '/settings/client-points', O, {}],
@@ -123,7 +127,7 @@ const AUTH = ['client', 'worker', 'manager', 'orgadmin', 'sysadmin', 'other'];
     ['GET', '/platform/admins', P], ['POST', '/platform/admins', P, {}], ['GET', '/platform/plans', P],
     ['POST', '/platform/plans', P, {}], ['PATCH', `/platform/plans/${DUMMY}`, P, {}],
     ['PUT', `/platform/orgs/${DUMMY}/subscription`, P, {}], ['POST', `/platform/orgs/${DUMMY}/payments`, P, {}],
-    ['GET', '/platform/billing/summary', P],
+    ['GET', '/platform/billing/summary', P], ['GET', '/platform/payout-balance', P],
     // issues — every signed-in user
     ['POST', '/issues', AUTH, {}], ['GET', '/issues', AUTH], ['PATCH', `/issues/${DUMMY}`, ['orgadmin', 'other', 'sysadmin'], {}],
   ];
@@ -141,6 +145,14 @@ const AUTH = ['client', 'worker', 'manager', 'orgadmin', 'sysadmin', 'other'];
       else if (shouldAllow && blocked) problems.push(`BLOCKED but should be allowed: ${role} ${method} ${path} → ${r.status} ${r.code || ''}`);
       else if (!shouldAllow && !blocked) problems.push(`ALLOWED but should be blocked: ${role} ${method} ${path} → ${r.status} ${r.code || ''}`);
     }
+  }
+
+  // The payout-balance check asks Flutterwave when a system admin runs it, so
+  // only the REFUSALS are tried here: nobody else may start one.
+  for (const role of ROLES.filter((r) => r !== 'sysadmin')) {
+    const r = await call('POST', '/platform/payout-balance/check', undefined, T[role]);
+    checks++;
+    if (!(r.status === 401 || r.status === 403)) problems.push(`ALLOWED but should be blocked: ${role} POST /platform/payout-balance/check → ${r.status} ${r.code || ''}`);
   }
 
   // ── Cross-organisation and cross-branch: real ids, must never succeed ──

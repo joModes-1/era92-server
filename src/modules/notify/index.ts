@@ -15,6 +15,12 @@ interface PushMessage {
   body: string;
   data?: Record<string, any>;
   sound?: string;
+  /**
+   * Expo's default is "normal" on Android, which the phone may hold back while
+   * it sleeps in a pocket. A car waiting to be taken is time-critical, so those
+   * go out as "high" and wake the phone.
+   */
+  priority?: 'default' | 'normal' | 'high';
 }
 
 /**
@@ -148,6 +154,38 @@ export async function notify(
       })));
       break;
 
+    case 'job_paid_online':
+      // The client paid by mobile money and the car closed itself.
+      messages.push(...tokens.map((to) => ({
+        to,
+        title: 'Paid by mobile money',
+        body: `${payload.plate ? `${payload.plate}: ` : ''}the client has paid${payload.amount_ugx ? ` UGX ${Number(payload.amount_ugx).toLocaleString()}` : ''}. The car is closed, no slide needed.`,
+        data: { event, wash_id: payload.wash_id },
+        sound: 'default',
+      })));
+      break;
+
+    case 'withdrawal_done':
+      messages.push(...tokens.map((to) => ({
+        to,
+        title: 'Withdrawal sent',
+        body: `UGX ${Number(payload.amount_ugx || 0).toLocaleString()} was sent to ${payload.phone_display || 'your phone'}.`,
+        data: { event, withdrawal_id: payload.withdrawal_id },
+        sound: 'default',
+      })));
+      break;
+
+    case 'withdrawal_failed':
+      messages.push(...tokens.map((to) => ({
+        to,
+        title: 'Withdrawal did not go through',
+        body: `UGX ${Number(payload.amount_ugx || 0).toLocaleString()} to ${payload.phone_display || 'your phone'} could not be sent. The money is back in your account.`,
+        data: { event, withdrawal_id: payload.withdrawal_id },
+        sound: 'default',
+        priority: 'high' as const,
+      })));
+      break;
+
     case 'wash_requested':
       // Fanned out by the caller to every worker with an open shift at the
       // branch — nobody is attached to the wash yet, so there is no single
@@ -158,6 +196,7 @@ export async function notify(
         body: `${payload.vehicle_class_name || 'A car'} — ${payload.service_name || 'wash'} is waiting to be accepted.`,
         data: { event, wash_id: payload.wash_id, job_no: payload.job_no },
         sound: 'default',
+        priority: 'high' as const,
       })));
       break;
 
@@ -170,6 +209,7 @@ export async function notify(
         body: `Job ${payload.job_no || ''}: ${payload.vehicle_class_name || 'a car'} — ${payload.service_name || 'wash'}.`,
         data: { event, wash_id: payload.wash_id, job_no: payload.job_no },
         sound: 'default',
+        priority: 'high' as const,
       })));
       break;
 

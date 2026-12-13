@@ -101,6 +101,27 @@ const envSchema = z.object({
   FLW_CUSTOMER_EMAIL: z.string().email().optional(),
   PUBLIC_API_URL: z.string().optional(),
 
+  // Worker withdrawals (modules/wallet/withdrawals) — who actually sends the
+  // money to a worker's MTN / Airtel number.
+  //  off          (default) the Withdraw button says withdrawals are not open
+  //               yet; nothing is ever debited. Safe everywhere.
+  //  fake         a stand-in that "sends" instantly and moves NO real money,
+  //               for local development and the test suites. A number ending
+  //               0000 is declined, 1111 stays pending, 2222 is unreachable.
+  //  flutterwave  real payouts through the same Flutterwave account that
+  //               collects (FLW_*). Needs, on that account: Transfers via API
+  //               switched on, this server's IP whitelisted, a funded UGX
+  //               balance. Real money moves: turn on deliberately.
+  WITHDRAW_PROVIDER: z.enum(['off', 'fake', 'flutterwave']).default('off'),
+
+  // The payout-balance check (modules/wallet/payoutBalance): what the
+  // Flutterwave balance has to cover is what workers are owed. The balance
+  // counts as "low" when it covers that with less than this much to spare.
+  PAYOUT_BALANCE_BUFFER_UGX: z.coerce.number().int().min(0).default(100000),
+  // With WITHDRAW_PROVIDER=fake there is no real balance to read; this is the
+  // one the check sees instead (so the screen and the tests have a number).
+  FAKE_PAYOUT_BALANCE_UGX: z.coerce.number().int().min(0).default(5000000),
+
   // Name lookup by phone (modules/nameLookup): a new client's registered
   // name from MTN MoMo or Airtel Money. All optional — a network with no
   // credentials is simply skipped, and with neither configured new clients

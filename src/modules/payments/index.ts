@@ -7,6 +7,7 @@ import { logger } from '@/app';
 import { createAppError } from '@/middleware/errorHandler';
 import { notify } from '@/modules/notify';
 import { normalizeUgPhone } from '@/utils/sms';
+import { checkByProviderRef } from '@/modules/wallet/withdrawals';
 import {
   startCharge, getCharge, flutterwaveEnabled, channelFor, publicBase, networkFromPhone,
   verifyWebhookSignature, FlutterwaveError, ChargeResult,
@@ -34,6 +35,15 @@ import {
  */
 
 const PROVIDER = 'flutterwave';
+
+/**
+ * Called once a wash's payment has been recorded as received, so the washes
+ * module can close the car without the worker sliding. A hook rather than an
+ * import, so this module does not depend on the washes routes (which import
+ * it). Never allowed to fail the payment: errors are logged.
+ */
+let washPaidHook: ((washId: string) => Promise<unknown>) | null = null;
+export function onWashPaid(fn: (washId: string) => Promise<unknown>): void { washPaidHook = fn; }
 
 /**
  * Records what Flutterwave said about a payment. Idempotent and safe to run
@@ -68,11 +78,22 @@ async function applyResult(paymentId: string, r: ChargeResult): Promise<any> {
         return { ...cur, status: 'failed' };
       }
       const channel = channelFor(r.network || cur.provider_method);
+      // The car may already have been closed as paid in cash while this
+      // request sat on the client's phone. The money still arrived, so the
+      // payment is recorded — but the wash is left as settled, and the
+      // double payment is logged for the business to refund.
+      const washNow = await client.query(`SELECT status, payment_method FROM washes WHERE id = $1 FOR UPDATE`, [cur.wash_id]);
+      const alreadyClosed = washNow.rows[0]?.status === 'settled';
       await client.query(
         `UPDATE payments SET status = 'succeeded', provider_status = $2, provider_method = COALESCE($3, provider_method),
                 confirmation_code = $4, paid_at = now(), updated_at = now() WHERE id = $1`,
-        [paymentId, r.status, r.network, r.chargeId]
+        [paymentId, alreadyClosed ? `${r.status} · paid after the car was closed as ${washNow.rows[0]?.payment_method || 'settled'}: refund due` : r.status, r.network, r.chargeId]
       );
+      if (alreadyClosed) {
+        logger.error({ paymentId, washId: cur.wash_id, amount: cur.amount_ugx }, '[FLW] paid after the wash was settled: refund due');
+        await client.query('COMMIT');
+        return { ...cur, status: 'succeeded', provider_method: r.network || cur.provider_method };
+      }
       await client.query(
         `UPDATE washes SET paid_online_at = now(), online_payment_ref = $2, online_payment_method = $3,
                 declared_payment_method = $3, updated_at = now() WHERE id = $1`,
@@ -80,6 +101,10 @@ async function applyResult(paymentId: string, r: ChargeResult): Promise<any> {
       );
       await client.query('COMMIT');
       notify('client', cur.client_id || '', 'payment_received', { wash_id: cur.wash_id, amount_ugx: cur.amount_ugx });
+      // Paid: close the car if it is washed (the hook checks), no slide needed.
+      if (washPaidHook) {
+        washPaidHook(cur.wash_id).catch((e: any) => logger.error({ washId: cur.wash_id, err: String(e?.message) }, '[FLW] auto-settle after payment failed'));
+      }
       return { ...cur, status: 'succeeded', provider_method: r.network || cur.provider_method };
     }
 
@@ -108,6 +133,119 @@ export async function refreshPayment(paymentId: string): Promise<any> {
   if (p.status !== 'pending' || !p.order_tracking_id || p.provider !== PROVIDER) return p;
   const r = await getCharge(p.order_tracking_id, p.org_id);
   return applyResult(paymentId, r);
+}
+
+// ─── Staff: the worker takes a mobile money payment for a car ──────────
+
+export type StaffCharge =
+  | { sent: true; payment_id: string; status: 'pending' | 'succeeded' | 'failed'; failure_reason: string | null }
+  | { sent: false; reason: string };
+
+/**
+ * The worker's "Take payment" screen, mobile money: sends a prompt to the
+ * number the worker typed (MTN or Airtel, as picked on the screen) for what
+ * is due on the wash. The client approves it with their PIN; the webhook, or
+ * the worker's screen asking for the status, marks the wash paid, and the
+ * washes module closes it — no slide.
+ *
+ * Never throws for an expected "can't": it answers { sent: false, reason }.
+ */
+export async function chargeWashFromStaff(
+  washId: string, input: { phone: string; network?: 'mtn' | 'airtel' }
+): Promise<StaffCharge> {
+  const pool = getPool();
+  if (!flutterwaveEnabled()) return { sent: false, reason: 'Mobile money is not switched on for this business. Take cash.' };
+
+  const w = await pool.query(
+    `SELECT id, org_id, status, is_redemption, quoted_amount_ugx, points_value_ugx, paid_online_at, job_no, client_id
+       FROM washes WHERE id = $1`,
+    [washId]
+  );
+  const wash = w.rows[0];
+  if (!wash) return { sent: false, reason: 'Wash not found.' };
+  if (!['in_progress', 'ready'].includes(wash.status)) return { sent: false, reason: 'This car is already closed.' };
+  if (wash.paid_online_at) return { sent: false, reason: 'This car is already paid.' };
+
+  const phone = normalizeUgPhone(input.phone || '');
+  if (!phone) return { sent: false, reason: "That phone number doesn't look right. Use a number like 0772 123 456." };
+  const network = input.network || networkFromPhone(phone);
+  if (!network) return { sent: false, reason: 'Choose MTN or Airtel for this number.' };
+
+  const amount = wash.is_redemption ? 0 : Math.max(0, Number(wash.quoted_amount_ugx) - Number(wash.points_value_ugx || 0));
+  if (amount <= 0) return { sent: false, reason: 'Nothing to pay for this car.' };
+
+  // Two taps must not put two prompts on the phone: a request to the same
+  // number from the last minute that is still waiting is reused.
+  const open = await pool.query(
+    `SELECT id FROM payments
+      WHERE wash_id = $1 AND provider = $2 AND status = 'pending' AND payer_phone = $3
+        AND created_at > now() - interval '1 minute'
+      ORDER BY created_at DESC LIMIT 1`,
+    [washId, PROVIDER, phone]
+  );
+  if (open.rows[0]) return { sent: true, payment_id: open.rows[0].id, status: 'pending', failure_reason: null };
+
+  const ref = `CW-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`.toUpperCase();
+  const ins = await pool.query(
+    `INSERT INTO payments (org_id, wash_id, client_id, provider, environment, merchant_reference, amount_ugx, payer_phone, provider_method)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+    [wash.org_id, wash.id, wash.client_id || null, PROVIDER, getEnv().FLW_ENV, ref, amount, phone, network]
+  );
+  const paymentId = ins.rows[0].id as string;
+  try {
+    const charge = await startCharge({
+      reference: ref,
+      amountUgx: amount,
+      phone,
+      network,
+      redirectUrl: `${publicBase()}/api/v1/payments/return?ref=${encodeURIComponent(ref)}`,
+      meta: { wash_id: wash.id, by: 'staff', ...(wash.job_no ? { job_no: String(wash.job_no) } : {}) },
+      orgId: wash.org_id,
+      idempotencyKey: crypto.createHash('sha256').update(ref).digest('hex'),
+    });
+    await pool.query(
+      `UPDATE payments SET order_tracking_id = $2, provider_status = $3, updated_at = now() WHERE id = $1`,
+      [paymentId, charge.chargeId, charge.status]
+    );
+    const now = charge.state === 'pending' ? null : await applyResult(paymentId, charge);
+    if (now?.status === 'failed') {
+      return { sent: true, payment_id: paymentId, status: 'failed', failure_reason: charge.processorMessage || 'The payment was refused.' };
+    }
+    return { sent: true, payment_id: paymentId, status: now?.status === 'succeeded' ? 'succeeded' : 'pending', failure_reason: null };
+  } catch (err: any) {
+    await pool.query(
+      `UPDATE payments SET status = 'failed', provider_status = $2, updated_at = now() WHERE id = $1 AND status = 'pending'`,
+      [paymentId, String(err?.message || 'Could not start').slice(0, 300)]
+    ).catch(() => {});
+    logger.error({ washId, err: String(err?.message) }, '[FLW] staff charge could not start');
+    return {
+      sent: true, payment_id: paymentId, status: 'failed',
+      failure_reason: err instanceof FlutterwaveError && err.rejected
+        ? "This number couldn't be asked to pay. Check the number and the network."
+        : "Couldn't reach mobile money just now. Try again, or take cash.",
+    };
+  }
+}
+
+/**
+ * The latest payment request on a wash, brought up to date with Flutterwave
+ * when it is still waiting. For the worker's app, which has no client to
+ * poll for it (the walk-in has no app).
+ */
+export async function washPaymentStatus(washId: string): Promise<{ status: string; failure_reason: string | null } | null> {
+  const pool = getPool();
+  const r = await pool.query(
+    `SELECT id, status, provider_status FROM payments WHERE wash_id = $1 AND provider = $2 ORDER BY created_at DESC LIMIT 1`,
+    [washId, PROVIDER]
+  );
+  let p = r.rows[0];
+  if (!p) return null;
+  if (p.status === 'pending') {
+    try { p = (await refreshPayment(p.id)) || p; } catch (err: any) {
+      logger.warn({ err: String(err?.message) }, '[FLW] status check failed, answering from the database');
+    }
+  }
+  return { status: p.status, failure_reason: p.status === 'failed' ? (p.provider_status || null) : null };
 }
 
 // ─── Client routes (authenticated; mounted at /me/payments) ──────────────
@@ -290,7 +428,11 @@ publicPaymentRouter.post('/webhook', async (req: Request, res: Response) => {
   const chargeId = typeof d.id === 'string' ? d.id : '';
   const ref = typeof d.reference === 'string' ? d.reference : '';
   try {
-    if (chargeId || ref) {
+    // A payout to a worker changed (transfer.disburse / transfer.reversal):
+    // same rule as a charge — the body only says which one to look at.
+    if (typeof req.body?.type === 'string' && req.body.type.startsWith('transfer.')) {
+      if (chargeId || ref) await checkByProviderRef(chargeId, ref);
+    } else if (chargeId || ref) {
       const row = await getPool().query(
         `SELECT id FROM payments WHERE provider = $3 AND (order_tracking_id = $1 OR merchant_reference = $2) LIMIT 1`,
         [chargeId, ref, PROVIDER]

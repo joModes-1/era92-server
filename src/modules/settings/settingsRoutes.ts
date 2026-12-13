@@ -5,6 +5,7 @@ import { createAppError } from '@/middleware/errorHandler';
 import { requireRole, getOrgId } from '@/middleware/requireRole';
 import { getConfig as getClientPointsConfig, adjust as adjustClientPoints } from '@/modules/clientPoints';
 import { getConfig as getDispatchConfig } from '@/modules/dispatch';
+import { getWithdrawalConfig } from '@/modules/wallet/withdrawals';
 
 /**
  * The owner's settings area. One place for the rules that used to be
@@ -206,6 +207,69 @@ router.put('/worker-points', requireRole('orgadmin'), async (req: Request, res: 
     );
     await client.query('COMMIT');
     res.json({ ok: true, data: await workerPointsView(orgId) });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    next(err);
+  } finally {
+    client.release();
+  }
+});
+
+// ─── Withdrawals: on/off, the fee, the smallest, the limit on other numbers ───
+
+// GET /settings/withdrawals — managers can read what their workers see
+router.get('/withdrawals', requireRole('orgadmin', 'manager'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    res.json({ ok: true, data: await getWithdrawalConfig(getPool(), getOrgId(req.actor!)) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const withdrawalsSchema = z.object({
+  enabled: z.boolean().optional(),
+  fee_ugx: z.number().int().min(0).max(50_000).optional(),
+  min_ugx: z.number().int().min(1).max(10_000_000).optional(),
+  // 0 = workers can only send to their own number.
+  other_daily_limit_ugx: z.number().int().min(0).max(50_000_000).optional(),
+  // The most cash a worker can hold and still withdraw (0 = none at all).
+  cash_hold_limit_ugx: z.number().int().min(0).max(50_000_000).optional(),
+});
+
+// PUT /settings/withdrawals — org admin only, audit-logged
+router.put('/withdrawals', requireRole('orgadmin'), async (req: Request, res: Response, next: NextFunction) => {
+  let body: z.infer<typeof withdrawalsSchema>;
+  try {
+    body = withdrawalsSchema.parse(req.body);
+  } catch (err: any) {
+    next(createAppError(400, 'VALIDATION_ERROR', 'Request validation failed', err.errors));
+    return;
+  }
+  const orgId = getOrgId(req.actor!);
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const before = await getWithdrawalConfig(client, orgId);
+    await client.query(`INSERT INTO withdrawal_configs (org_id) VALUES ($1) ON CONFLICT (org_id) DO NOTHING`, [orgId]);
+    await client.query(
+      `UPDATE withdrawal_configs
+          SET enabled = COALESCE($2, enabled),
+              fee_ugx = COALESCE($3, fee_ugx),
+              min_ugx = COALESCE($4, min_ugx),
+              other_daily_limit_ugx = COALESCE($5, other_daily_limit_ugx),
+              cash_hold_limit_ugx = COALESCE($6, cash_hold_limit_ugx),
+              updated_at = now()
+        WHERE org_id = $1`,
+      [orgId, body.enabled ?? null, body.fee_ugx ?? null, body.min_ugx ?? null, body.other_daily_limit_ugx ?? null,
+       body.cash_hold_limit_ugx ?? null]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (org_id, actor_type, actor_id, action, entity, entity_id, "before", "after")
+       VALUES ($1, 'staff', $2, 'withdrawal_config.updated', 'withdrawal_configs', $1, $3, $4)`,
+      [orgId, req.actor!.sub, JSON.stringify(before), JSON.stringify(body)]
+    );
+    await client.query('COMMIT');
+    res.json({ ok: true, data: await getWithdrawalConfig(getPool(), orgId) });
   } catch (err) {
     await client.query('ROLLBACK');
     next(err);

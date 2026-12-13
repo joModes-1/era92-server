@@ -23,6 +23,7 @@ import meRouter from '@/modules/auth/meRouter';
 
 // Platform routes
 import platformOrgRouter from '@/modules/platform/orgRoutes';
+import platformPayoutBalanceRouter from '@/modules/platform/payoutBalanceRoutes';
 
 // Staff routes
 import staffRouter from '@/modules/staff/staffRoutes';
@@ -95,6 +96,7 @@ app.use('/api/v1/payments', publicPaymentRouter);
 // Global auth + password-changed check for all protected routes
 app.use('/api/v1/me', authenticate, requirePasswordChanged, meRouter);
 app.use('/api/v1/platform', authenticate, requirePasswordChanged, platformOrgRouter);
+app.use('/api/v1/platform', authenticate, requirePasswordChanged, platformPayoutBalanceRouter);
 app.use('/api/v1/staff', authenticate, requirePasswordChanged, staffRouter);
 app.use('/api/v1/branches', authenticate, requirePasswordChanged, branchRouter);
 app.use('/api/v1/me/branches', authenticate, requirePasswordChanged, clientBranchRouter);

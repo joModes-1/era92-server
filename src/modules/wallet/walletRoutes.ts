@@ -3,12 +3,23 @@ import { z } from 'zod';
 import { getPool } from '@/db';
 import { createAppError } from '@/middleware/errorHandler';
 import { requireRole, getOrgId } from '@/middleware/requireRole';
-import { getAccount, cashHandover, post, cashOwed, cashOwedFor } from '@/modules/wallet';
+import { getAccount, cashHandover, post, cashOwed, cashOwedFor, coverCashFromAccount, cashHeldError } from '@/modules/wallet';
+import {
+  payoutProvider, getWithdrawalConfig, findByRequestId, createWithdrawal, sendWithdrawal, withdrawalView,
+  sentToOthersToday, inFlightTotal, issueWithdrawCode, consumeWithdrawCode,
+} from '@/modules/wallet/withdrawals';
+import { registeredName } from '@/modules/nameLookup';
+import { networkFromPhone } from '@/modules/payments/flutterwave';
+import { normalizeUgPhone, displayUgPhone } from '@/utils/sms';
 
 /**
  * Worker wallet endpoints.
  *
  *   GET  /wallet/me                     any staff — own balance, what they owe, history
+ *   POST /wallet/withdraw/preview       any staff — who a number belongs to, before sending
+ *   POST /wallet/withdraw/code          any staff — text a confirmation code (another person's number)
+ *   POST /wallet/withdraw               any staff — send money from their account to MTN / Airtel
+ *   POST /wallet/cash/cover             any staff — pay down the cash they hold with commission in their account
  *   GET  /wallet                        manager (own branch) / org admin — everyone's balance
  *   GET  /wallet/:staffId/ledger        manager / org admin, scoped
  *   POST /wallet/:staffId/cash-handover manager / org admin — confirm cash received
@@ -42,22 +53,62 @@ async function ledgerFor(staffId: string, limit = 50) {
   const r = await getPool().query(
     `SELECT l.id, l.kind, l.amount_ugx, l.balance_after_ugx, l.reason, l.created_at,
             l.wash_id, w.job_no, w.payment_method, su.full_name AS created_by_name,
-            s.name AS service_name, vc.name AS vehicle_class_name
+            s.name AS service_name, vc.name AS vehicle_class_name,
+            wd.phone AS withdrawal_phone, wd.status AS withdrawal_status, l.cash_cover_ugx
        FROM wallet_ledger l
        LEFT JOIN washes w ON w.id = l.wash_id
        LEFT JOIN services s ON s.id = w.service_id
        LEFT JOIN vehicle_classes vc ON vc.id = w.vehicle_class_id
        LEFT JOIN staff_users su ON su.id = l.created_by
+       LEFT JOIN wallet_withdrawals wd ON wd.id = l.withdrawal_id
       WHERE l.staff_id = $1
       ORDER BY l.seq DESC
       LIMIT $2`,
     [staffId, limit]
   );
-  return r.rows.map((row: any) => ({
+  return r.rows.map(({ withdrawal_phone, cash_cover_ugx, ...row }: any) => ({
     ...row,
     amount_ugx: Number(row.amount_ugx),
+    // Only a 'cash_cover' row has one: the cash it covered (its amount_ugx is 0).
+    cover_ugx: Number(cash_cover_ugx),
     balance_after_ugx: Number(row.balance_after_ugx),
+    // Where a withdrawal went, as the worker reads a number.
+    withdrawal_phone_display: withdrawal_phone ? displayUgPhone(withdrawal_phone) : null,
   }));
+}
+
+/**
+ * What the Withdraw button needs: whether it can be used, what it costs, the
+ * most that can go out, and the limit on other people's numbers. `open` is
+ * false until the owner has switched withdrawals on AND a payout provider is
+ * set up — `closed_because` says which, so the app can tell the worker.
+ */
+async function withdrawOptions(staffId: string, orgId: string, view: ReturnType<typeof walletView>) {
+  const pool = getPool();
+  const cfg = await getWithdrawalConfig(pool, orgId);
+  const provider = payoutProvider();
+  const staff = (await pool.query(`SELECT phone FROM staff_users WHERE id = $1`, [staffId])).rows[0];
+  const own = staff?.phone ? normalizeUgPhone(staff.phone) : null;
+  const usedOthers = await sentToOthersToday(pool, staffId);
+  // Holding more of the business's cash than the owner allows: closed until it is handed in or covered.
+  const tooMuchCash = view.owes_ugx > cfg.cash_hold_limit_ugx;
+  return {
+    open: !!provider && cfg.enabled && !!own && !tooMuchCash,
+    closed_because: !provider ? 'not_set_up' : !cfg.enabled ? 'switched_off' : !own ? 'no_phone' : tooMuchCash ? 'cash_held' : null,
+    cash_held_ugx: view.owes_ugx,
+    cash_limit_ugx: cfg.cash_hold_limit_ugx,
+    fee_ugx: cfg.fee_ugx,
+    min_ugx: cfg.min_ugx,
+    // What can be sent: the account less the fee the worker pays.
+    max_ugx: Math.max(0, view.available_ugx - cfg.fee_ugx),
+    own_phone: own,
+    own_phone_display: own ? displayUgPhone(own) : null,
+    own_network: own ? networkFromPhone(own) : null,
+    other_daily_limit_ugx: cfg.other_daily_limit_ugx,
+    other_remaining_today_ugx: Math.max(0, cfg.other_daily_limit_ugx - usedOthers),
+    // Already taken off the account, not confirmed by the network yet.
+    in_flight_ugx: await inFlightTotal(pool, staffId),
+  };
 }
 
 /**
@@ -140,10 +191,14 @@ router.get('/me', requireRole('orgadmin', 'manager', 'worker'), async (req: Requ
     const today = split('today');
     const week = split('week');
     const month = split('month');
+    const view = walletView(acct, await cashOwed(pool, staffId));
     res.json({
       ok: true,
       data: {
-        ...walletView(acct, await cashOwed(pool, staffId)),
+        ...view,
+        // The most cash they could pay down from their own account right now.
+        cover_max_ugx: Math.min(view.owes_ugx, view.available_ugx),
+        withdraw: await withdrawOptions(staffId, getOrgId(req.actor!), view),
         commission: {
           today_ugx: today.account_ugx + today.cash_ugx,
           week_ugx: week.account_ugx + week.cash_ugx,
@@ -155,6 +210,227 @@ router.get('/me', requireRole('orgadmin', 'manager', 'worker'), async (req: Requ
     });
   } catch (err) {
     next(err);
+  }
+});
+
+// ─── Withdrawing ────────────────────────────────────────────────────────────
+
+/**
+ * The worker, their own number, and where this withdrawal is going. A number
+ * left out means their own. Only MTN and Airtel numbers can be paid.
+ */
+async function withdrawContext(req: Request, destInput?: string) {
+  const staffId = req.actor!.sub;
+  const staff = (await getPool().query(`SELECT phone, full_name FROM staff_users WHERE id = $1`, [staffId])).rows[0];
+  const own = staff?.phone ? normalizeUgPhone(staff.phone) : null;
+  if (!own) throw createAppError(409, 'NO_PHONE', 'Your account has no phone number on it.');
+  const dest = destInput ? normalizeUgPhone(destInput) : own;
+  if (!dest) throw createAppError(422, 'INVALID_PHONE', 'Enter a valid Ugandan mobile number');
+  const network = networkFromPhone(dest);
+  if (!network) throw createAppError(422, 'UNSUPPORTED_NETWORK', 'You can only send to an MTN or Airtel number');
+  return { staffId, orgId: getOrgId(req.actor!), own, dest, network, toSelf: dest === own, staffName: String(staff.full_name || '') };
+}
+
+/** The provider and the owner's rules, or the error that says withdrawals are closed. */
+async function openForWithdrawals(orgId: string, staffId: string) {
+  const provider = payoutProvider();
+  if (!provider) throw createAppError(503, 'WITHDRAWALS_UNAVAILABLE', 'Withdrawals are not open yet.');
+  const cfg = await getWithdrawalConfig(getPool(), orgId);
+  if (!cfg.enabled) throw createAppError(403, 'WITHDRAWALS_OFF', 'Withdrawals are switched off right now.');
+  // Too much of the business's cash in hand: hand it in (or cover it) first.
+  // createWithdrawal checks this again under the worker's lock.
+  const held = await cashOwed(getPool(), staffId);
+  if (held > cfg.cash_hold_limit_ugx) throw cashHeldError(held, cfg.cash_hold_limit_ugx);
+  return { provider, cfg };
+}
+
+// Name lookups cost a call to the network and say who owns a number: a worker
+// checking where their money goes is fine, walking through numbers is not.
+const lookups = new Map<string, { count: number; windowStart: number }>();
+function allowLookup(staffId: string): boolean {
+  const now = Date.now();
+  const rec = lookups.get(staffId);
+  if (!rec || now - rec.windowStart > 3600_000) { lookups.set(staffId, { count: 1, windowStart: now }); return true; }
+  if (rec.count >= 30) return false;
+  rec.count++;
+  return true;
+}
+
+const previewSchema = z.object({ phone: z.string().min(9).max(20) });
+
+// POST /wallet/withdraw/preview — "you are sending to JOHN MUKASA (MTN)"
+router.post('/withdraw/preview', requireRole('orgadmin', 'manager', 'worker'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    let body: z.infer<typeof previewSchema>;
+    try {
+      body = previewSchema.parse(req.body);
+    } catch (err: any) {
+      throw createAppError(400, 'VALIDATION_ERROR', 'Request validation failed', err.errors);
+    }
+    const ctx = await withdrawContext(req, body.phone);
+    let name: string | null = ctx.toSelf ? ctx.staffName || null : null;
+    if (!ctx.toSelf) {
+      if (!allowLookup(ctx.staffId)) throw createAppError(429, 'LOOKUP_LIMIT', 'Too many checks. Try again later.');
+      // The registered name, or nothing: an invented name would be worse than none.
+      name = (await registeredName(ctx.dest).catch(() => null))?.name ?? null;
+    }
+    res.json({
+      ok: true,
+      data: {
+        phone: ctx.dest, phone_display: displayUgPhone(ctx.dest), network: ctx.network,
+        to_self: ctx.toSelf, name, needs_code: !ctx.toSelf,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const codeSchema = z.object({
+  amount_ugx: z.number().int().positive().max(50_000_000),
+  phone: z.string().min(9).max(20),
+});
+
+// POST /wallet/withdraw/code — texts the worker's OWN phone a code for this number and amount
+router.post('/withdraw/code', requireRole('orgadmin', 'manager', 'worker'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    let body: z.infer<typeof codeSchema>;
+    try {
+      body = codeSchema.parse(req.body);
+    } catch (err: any) {
+      throw createAppError(400, 'VALIDATION_ERROR', 'Request validation failed', err.errors);
+    }
+    const ctx = await withdrawContext(req, body.phone);
+    if (ctx.toSelf) throw createAppError(400, 'NO_CODE_NEEDED', 'Sending to your own number needs no code.');
+    await openForWithdrawals(ctx.orgId, ctx.staffId);
+    const sent = await issueWithdrawCode({ ownPhone: ctx.own, destPhone: ctx.dest, amountUgx: body.amount_ugx });
+    res.json({ ok: true, data: { sent: sent.sent, sent_to: displayUgPhone(ctx.own), ...(sent.otp_code ? { otp_code: sent.otp_code } : {}) } });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const withdrawSchema = z.object({
+  amount_ugx: z.number().int().positive().max(50_000_000),
+  /** Where to send it; left out means the worker's own number. */
+  phone: z.string().min(9).max(20).optional(),
+  /** The code texted by /withdraw/code — needed for another person's number. */
+  code: z.string().length(4).optional(),
+  /** The app's id for this attempt: tapping twice, or retrying after a bad connection, is ONE withdrawal. */
+  request_id: z.string().min(8).max(64).regex(/^[A-Za-z0-9_-]+$/),
+});
+
+// POST /wallet/withdraw — take it out of the account and send it
+router.post('/withdraw', requireRole('orgadmin', 'manager', 'worker'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    let body: z.infer<typeof withdrawSchema>;
+    try {
+      body = withdrawSchema.parse(req.body);
+    } catch (err: any) {
+      throw createAppError(400, 'VALIDATION_ERROR', 'Request validation failed', err.errors);
+    }
+    const pool = getPool();
+    const staffId = req.actor!.sub;
+    const orgId = getOrgId(req.actor!);
+
+    const respond = async (w: any) => {
+      const acct = await getAccount(pool, staffId, orgId);
+      res.json({ ok: true, data: { withdrawal: withdrawalView(w), wallet: walletView(acct, await cashOwed(pool, staffId)) } });
+    };
+
+    // The same request again (a double tap, a retry): the answer it already has.
+    const seen = await findByRequestId(pool, staffId, body.request_id);
+    if (seen) { await respond(seen); return; }
+
+    const { provider, cfg } = await openForWithdrawals(orgId, staffId);
+    const ctx = await withdrawContext(req, body.phone);
+
+    if (body.amount_ugx < cfg.min_ugx) {
+      throw createAppError(422, 'BELOW_MINIMUM', `The smallest withdrawal is UGX ${cfg.min_ugx.toLocaleString()}`, { min_ugx: cfg.min_ugx });
+    }
+    // Early, so a worker who asks for too much isn't told off after typing a code.
+    const view = walletView(await getAccount(pool, staffId, orgId), await cashOwed(pool, staffId));
+    if (body.amount_ugx + cfg.fee_ugx > view.available_ugx) {
+      throw createAppError(422, 'INSUFFICIENT_FUNDS',
+        `You can withdraw up to UGX ${Math.max(0, view.available_ugx - cfg.fee_ugx).toLocaleString()} (the fee is UGX ${cfg.fee_ugx.toLocaleString()})`,
+        { max_ugx: Math.max(0, view.available_ugx - cfg.fee_ugx), fee_ugx: cfg.fee_ugx });
+    }
+
+    let recipientName: string | null = ctx.toSelf ? ctx.staffName || null : null;
+    if (!ctx.toSelf) {
+      if (cfg.other_daily_limit_ugx <= 0) {
+        throw createAppError(403, 'OTHER_NUMBERS_OFF', 'Sending to other numbers is switched off. Send it to your own number.');
+      }
+      const used = await sentToOthersToday(pool, staffId);
+      if (used + body.amount_ugx > cfg.other_daily_limit_ugx) {
+        const remaining = Math.max(0, cfg.other_daily_limit_ugx - used);
+        throw createAppError(422, 'DAILY_LIMIT', remaining > 0
+          ? `You can send up to UGX ${remaining.toLocaleString()} more to other numbers today`
+          : 'You have reached today\'s limit for sending to other numbers', { remaining_ugx: remaining });
+      }
+      if (!body.code) throw createAppError(400, 'CODE_REQUIRED', 'Enter the code we texted you.');
+      await consumeWithdrawCode({ ownPhone: ctx.own, destPhone: ctx.dest, amountUgx: body.amount_ugx, code: body.code });
+      recipientName = (await registeredName(ctx.dest).catch(() => null))?.name ?? null;
+    }
+
+    const { withdrawal, created } = await createWithdrawal({
+      staffId, orgId, amountUgx: body.amount_ugx, feeUgx: cfg.fee_ugx, phone: ctx.dest, network: ctx.network,
+      recipientName, toSelf: ctx.toSelf, requestId: body.request_id, provider,
+      otherDailyLimitUgx: cfg.other_daily_limit_ugx, cashHoldLimitUgx: cfg.cash_hold_limit_ugx,
+    });
+    if (!created) { await respond(withdrawal); return; }
+
+    // Ask the provider now, and give it up to 20 seconds to answer so the
+    // worker usually sees the result. If it is slower the withdrawal stays
+    // "processing" (the money is already off the account) and the sweeper
+    // and the provider's webhook settle it.
+    const sending = sendWithdrawal(withdrawal.id).catch((err: any) => {
+      console.error('[WITHDRAW] send failed:', err?.message);
+      return null;
+    });
+    const settled = await Promise.race([sending, new Promise<null>((r) => setTimeout(() => r(null), 20_000))]);
+    await respond(settled ?? (await findByRequestId(pool, staffId, body.request_id)) ?? withdrawal);
+  } catch (err) {
+    next(err);
+  }
+});
+
+const coverSchema = z.object({
+  amount_ugx: z.number().int().positive().max(50_000_000),
+  /** The app's id for this attempt: tapping twice, or retrying after a bad connection, is ONE cover. */
+  request_id: z.string().min(8).max(64).regex(/^[A-Za-z0-9_-]+$/),
+});
+
+// POST /wallet/cash/cover — pay down the cash I hold with commission already in my account
+router.post('/cash/cover', requireRole('orgadmin', 'manager', 'worker'), async (req: Request, res: Response, next: NextFunction) => {
+  let body: z.infer<typeof coverSchema>;
+  try {
+    body = coverSchema.parse(req.body);
+  } catch (err: any) {
+    next(createAppError(400, 'VALIDATION_ERROR', 'Request validation failed', err.errors));
+    return;
+  }
+  const staffId = req.actor!.sub;
+  const orgId = getOrgId(req.actor!);
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const r = await coverCashFromAccount(client, { staffId, orgId, amountUgx: body.amount_ugx, requestId: body.request_id });
+    if (!r.replay) {
+      await client.query(
+        `INSERT INTO audit_logs (org_id, actor_type, actor_id, action, entity, entity_id, "after")
+         VALUES ($1, 'staff', $2, 'wallet.cash_cover', 'staff_users', $2, $3)`,
+        [orgId, staffId, JSON.stringify({ amount_ugx: r.coveredUgx })]
+      );
+    }
+    const owed = await cashOwed(client, staffId);
+    await client.query('COMMIT');
+    res.json({ ok: true, data: { covered_ugx: r.coveredUgx, replay: r.replay, wallet: walletView(r.account, owed) } });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    next(err);
+  } finally {
+    client.release();
   }
 });
 

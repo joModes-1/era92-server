@@ -336,6 +336,132 @@ export async function getCharge(chargeId: string, orgId?: string): Promise<Charg
   return result;
 }
 
+// ─── Transfers (payouts to a worker's mobile money) ─────────────────────────
+//
+// From the v4 "Initiate an Orchestrator transfer" page (POST /direct-transfers)
+// and "Retrieve a transfer" (GET /transfers/{id}). Not confirmed against a
+// live Uganda payout yet, so read these as the first thing to check when the
+// first real withdrawal is tried:
+//  - msisdn is sent with the country code (2567…), digits only: the page's
+//    only example has one. If Flutterwave wants it local, change `msisdn`.
+//  - the network is looked up from /mobile-networks like for charges.
+//  - status words: NEW / PENDING / INITIATED = still going, SUCCESSFUL = sent,
+//    FAILED / CANCELLED = not sent.
+//  - the account needs Transfers-via-API switched on in the dashboard, this
+//    server's IP whitelisted, and a funded UGX balance.
+
+export interface TransferResult {
+  transferId: string;
+  /** Ours: sent, not sent, or still going. */
+  state: 'succeeded' | 'failed' | 'pending';
+  /** Flutterwave's own word: NEW, PENDING, SUCCESSFUL, FAILED… */
+  status: string;
+  /** Why it failed, when Flutterwave says. */
+  failureReason: string | null;
+  /** The fee Flutterwave took, if it says. */
+  fee: number | null;
+}
+
+function toTransferResult(d: any): TransferResult {
+  const status = String(d?.status || 'PENDING').toUpperCase();
+  const state = status === 'SUCCESSFUL' || status === 'SUCCEEDED' ? 'succeeded'
+    : status === 'FAILED' || status === 'CANCELLED' || status === 'CANCELED' ? 'failed'
+    : 'pending';
+  const why = d?.provider_response?.message ?? d?.complete_message ?? d?.processor_response?.message ?? null;
+  return {
+    transferId: String(d?.id || ''),
+    state,
+    status,
+    failureReason: state === 'failed' ? (why ? String(why).slice(0, 300) : 'The payout was declined') : null,
+    fee: d?.fee != null && Number.isFinite(Number(d.fee)) ? Number(d.fee) : null,
+  };
+}
+
+export interface StartTransferInput {
+  /** Ours, unique: 6–42 letters, digits and hyphens. */
+  reference: string;
+  amountUgx: number;
+  phone: string;
+  network: Network;
+  /** The registered name where we have it, else the worker's own. */
+  recipientName: string;
+  narration?: string;
+  /** Same key on every retry of the same payout: it is then never sent twice. */
+  idempotencyKey: string;
+  orgId?: string;
+}
+
+/** Sends UGX to a mobile-money number. The answer is usually still pending. */
+export async function startTransfer(input: StartTransferInput): Promise<TransferResult> {
+  const creds = credentialsFor(input.orgId);
+  if (!creds) throw new FlutterwaveError('Flutterwave is not configured', 0, false);
+  const e164 = normalizeUgPhone(input.phone);
+  if (!e164) throw new FlutterwaveError('Not a Ugandan mobile number', 422, true);
+  const network = await networkValue(creds, input.network);
+
+  const parts = input.recipientName.trim().split(/\s+/).filter(Boolean);
+  const first = parts[0] || 'Worker';
+  const last = parts.length > 1 ? parts.slice(1).join(' ') : first;
+
+  const r = await call(creds, '/direct-transfers', {
+    method: 'POST',
+    idempotencyKey: input.idempotencyKey,
+    body: {
+      action: 'instant',
+      type: 'mobile_money',
+      reference: input.reference,
+      narration: (input.narration || 'era92 Carwash withdrawal').slice(0, 180),
+      payment_instruction: {
+        source_currency: 'UGX',
+        destination_currency: 'UGX',
+        amount: { value: Math.round(input.amountUgx), applies_to: 'destination_currency' },
+        recipient: {
+          type: 'mobile_money',
+          name: { first, last },
+          mobile_money: { network, country: 'UG', msisdn: e164.replace(/\D/g, '') },
+        },
+      },
+    },
+  });
+  const result = toTransferResult(r?.data);
+  if (!result.transferId) throw new FlutterwaveError('Flutterwave returned no transfer id', 502, false);
+  logger.info({ reference: input.reference, transferId: result.transferId, status: result.status, phone: maskPhone(e164) }, '[FLW] transfer started');
+  return result;
+}
+
+/** The authoritative answer for a transfer we started. */
+export async function getTransfer(transferId: string, orgId?: string): Promise<TransferResult> {
+  const creds = credentialsFor(orgId);
+  if (!creds) throw new FlutterwaveError('Flutterwave is not configured', 0, false);
+  const r = await call(creds, `/transfers/${encodeURIComponent(transferId)}`);
+  const result = toTransferResult(r?.data);
+  logger.info({ transferId, status: result.status }, '[FLW] transfer status');
+  return result;
+}
+
+// ─── Wallet balance (what payouts can draw on) ──────────────────────────────
+//
+// From the v4 "Fetch a currency's wallet balance" page: GET /wallets/balances/
+// {currency} with X-Trace-Id, answering { status, message, data: { currency,
+// available_balance } }. The docs call available_balance "your balance for
+// transfers": it is the number a payout is checked against. Read-only.
+
+export interface WalletBalance {
+  currency: string;
+  /** Whole units of the currency (UGX has no cents). */
+  available: number;
+}
+
+export async function getWalletBalance(currency = 'UGX', orgId?: string): Promise<WalletBalance> {
+  const creds = credentialsFor(orgId);
+  if (!creds) throw new FlutterwaveError('Flutterwave is not configured', 0, false);
+  const r = await call(creds, `/wallets/balances/${encodeURIComponent(currency)}`);
+  const available = Number(r?.data?.available_balance);
+  if (!Number.isFinite(available)) throw new FlutterwaveError('Flutterwave returned no balance', 502, false);
+  logger.info({ currency, available }, '[FLW] wallet balance');
+  return { currency: String(r?.data?.currency || currency), available: Math.floor(available) };
+}
+
 /** The app only distinguishes MTN and Airtel. */
 export function channelFor(network: string | null): Network {
   return /airtel/i.test(network || '') ? 'airtel' : 'mtn';

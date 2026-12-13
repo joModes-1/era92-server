@@ -410,7 +410,8 @@ async function insertBookedWash(client: PoolClient, o: {
 async function tellBranchWorkers(branchId: string, cars: { wash: any; resolved: ResolvedCar }[]) {
   const workers = await getPool().query(
     `SELECT DISTINCT s.worker_id FROM shifts s JOIN staff_users su ON su.id = s.worker_id
-      WHERE s.branch_id = $1 AND s.status = 'open' AND su.role = 'worker'`,
+      WHERE s.branch_id = $1 AND s.status = 'open' AND su.role = 'worker'
+        AND su.status = 'active' AND su.on_duty`,
     [branchId]
   );
   for (const row of workers.rows) {

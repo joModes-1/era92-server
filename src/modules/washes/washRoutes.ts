@@ -15,6 +15,7 @@ import {
 import { notify } from '@/modules/notify';
 import { generateReceiptNo } from '@/utils/receiptNo';
 import { normalizeUgPhone, sendSms, smsEnabled } from '@/utils/sms';
+import { onWashPaid, chargeWashFromStaff, washPaymentStatus } from '@/modules/payments';
 
 const router = Router();
 
@@ -420,6 +421,7 @@ router.get('/queue', requireRole('orgadmin', 'manager', 'worker'), async (req: R
               vc.name as vehicle_class_name, s.name as service_name,
               su.full_name as worker_name,
               CASE WHEN w.client_attach_method = 'walk_in_phone' THEN NULL ELSE c.full_name END as client_name,
+              CASE WHEN w.client_attach_method = 'walk_in_phone' THEN c.phone ELSE NULL END as walk_in_phone,
               EXTRACT(EPOCH FROM (now() - w.started_at)) / 60 as elapsed_minutes
        FROM washes w
        JOIN vehicle_classes vc ON w.vehicle_class_id = vc.id
@@ -440,6 +442,7 @@ router.get('/queue', requireRole('orgadmin', 'manager', 'worker'), async (req: R
               vc.name as vehicle_class_name, s.name as service_name,
               su.full_name as worker_name,
               CASE WHEN w.client_attach_method = 'walk_in_phone' THEN NULL ELSE c.full_name END as client_name,
+              CASE WHEN w.client_attach_method = 'walk_in_phone' THEN c.phone ELSE NULL END as walk_in_phone,
               EXTRACT(EPOCH FROM (now() - w.wash_done_at)) / 60 as elapsed_minutes
        FROM washes w
        JOIN vehicle_classes vc ON w.vehicle_class_id = vc.id
@@ -451,13 +454,24 @@ router.get('/queue', requireRole('orgadmin', 'manager', 'worker'), async (req: R
       [branchId]
     );
 
-    const washing = washingResult.rows.map((r) => ({
+    // The number a worker typed for a walk-in goes out masked ("0772 ••• 456"):
+    // enough to tell the customer apart on the card, not to copy down. The
+    // raw number is never sent, and the name stays withheld for the same
+    // reason — a typed number does not prove who is at the bay.
+    const maskedPhone = (e164: string | null): string | null => {
+      const m = /^\+256(\d{9})$/.exec(e164 || '');
+      return m ? `0${m[1].slice(0, 3)} ••• ${m[1].slice(6)}` : null;
+    };
+
+    const washing = washingResult.rows.map(({ walk_in_phone, ...r }) => ({
       ...r,
+      client_phone: maskedPhone(walk_in_phone),
       elapsed_minutes: Math.round((Date.now() - new Date(r.started_at).getTime()) / 60000),
     }));
 
-    const ready = readyResult.rows.map((r) => ({
+    const ready = readyResult.rows.map(({ walk_in_phone, ...r }) => ({
       ...r,
+      client_phone: maskedPhone(walk_in_phone),
       elapsed_minutes: Math.round(parseFloat(r.elapsed_minutes) || 0),
       stale: (parseFloat(r.elapsed_minutes) || 0) > readyAlertMin,
     }));
@@ -504,7 +518,7 @@ router.get('/queue', requireRole('orgadmin', 'manager', 'worker'), async (req: R
       stats = await offerStats(pool, req.actor!.sub);
       const done = await pool.query(
         `SELECT w.id, w.job_no, w.plate, w.amount_ugx, w.settled_at, w.worker_points_to_award, w.worker_commission_ugx,
-                (w.origin = 'worker') AS walk_in,
+                w.payment_method, (w.origin = 'worker') AS walk_in,
                 vc.name AS vehicle_class_name, s.name AS service_name
            FROM washes w
            JOIN vehicle_classes vc ON vc.id = w.vehicle_class_id
@@ -698,10 +712,64 @@ router.post('/:id/wash-done', requireRole('orgadmin', 'manager', 'worker'), asyn
     const wash = result.rows[0];
     notify('client', wash.client_id || '', 'ready_for_collection', { wash_id: wash.id, job_no: wash.job_no });
 
-    res.json({ ok: true, data: { id: wash.id, status: 'ready', job_no: wash.job_no } });
+    // Paid online already (an app client who paid while it was being
+    // washed): close it now, nothing for the worker to slide.
+    const after = await pool.query(`SELECT paid_online_at FROM washes WHERE id = $1`, [wash.id]);
+    const autoSettled = after.rows[0]?.paid_online_at ? await autoSettlePaidWash(wash.id) : false;
+
+    res.json({ ok: true, data: { id: wash.id, status: autoSettled ? 'settled' : 'ready', job_no: wash.job_no, auto_settled: autoSettled } });
   } catch (err) {
     next(err);
   }
+});
+
+// ─── Take payment: mobile money from the worker's phone ──────
+
+async function washAtMyBranch(req: Request, id: string): Promise<boolean> {
+  const r = await getPool().query(`SELECT 1 FROM washes WHERE id = $1 AND branch_id = $2`, [id, req.actor!.branch_id]);
+  return r.rows.length > 0;
+}
+
+const requestPaymentSchema = z.object({
+  phone: z.string().min(9).max(20),
+  network: z.enum(['mtn', 'airtel']).optional(),
+});
+
+/**
+ * POST /washes/:id/request-payment { phone, network } — the worker's Take
+ * payment screen: send a mobile money prompt to the number the client gives.
+ * The car closes itself when they approve it.
+ */
+router.post('/:id/request-payment', requireRole('orgadmin', 'manager', 'worker'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id);
+    if (!(await washAtMyBranch(req, id))) { next(createAppError(404, 'NOT_FOUND', 'Wash not found')); return; }
+    const body = requestPaymentSchema.parse(req.body);
+    const r = await chargeWashFromStaff(id, { phone: body.phone, network: body.network });
+    res.json({ ok: true, data: r });
+  } catch (err) { next(err); }
+});
+
+/**
+ * GET /washes/:id/payment — where the walk-in's payment is. Asks Flutterwave
+ * while it is waiting; when it has gone through, the car is closed by then
+ * (status 'settled'), and the worker's app says so.
+ */
+router.get('/:id/payment', requireRole('orgadmin', 'manager', 'worker'), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = String(req.params.id);
+    if (!(await washAtMyBranch(req, id))) { next(createAppError(404, 'NOT_FOUND', 'Wash not found')); return; }
+    const p = await washPaymentStatus(id);
+    // A payment that went through while the car was still being washed is
+    // closed when washing finishes; one that went through after it is closed
+    // by the payment itself. Either way, a ready car that is paid is closed.
+    let w = (await getPool().query(`SELECT status, paid_online_at FROM washes WHERE id = $1`, [id])).rows[0];
+    if (w?.status === 'ready' && w.paid_online_at) {
+      await autoSettlePaidWash(id);
+      w = (await getPool().query(`SELECT status, paid_online_at FROM washes WHERE id = $1`, [id])).rows[0];
+    }
+    res.json({ ok: true, data: { payment: p, wash_status: w?.status || null, paid: !!w?.paid_online_at } });
+  } catch (err) { next(err); }
 });
 
 // ─── POST /washes/settle-by-token — Default settle path ──────
@@ -1226,6 +1294,55 @@ async function settleWash(
     client.release();
   }
 }
+
+/**
+ * Closes a washed car that has been paid by mobile money, so the worker
+ * doesn't slide for money that is already in. Runs the same settlement as
+ * the slide (commission, points, wallet, receipt SMS), as the worker who
+ * washed the car, on their open shift.
+ *
+ * Only a car that is ready AND paid online; anything else is left alone.
+ * Without an open shift for that worker it can't settle, and the car stays
+ * for the slide as before. Returns whether the car is now closed.
+ */
+async function autoSettlePaidWash(washId: string): Promise<boolean> {
+  const pool = getPool();
+  const w = (await pool.query(
+    `SELECT id, status, paid_online_at, started_by_worker_id, branch_id, org_id, plate, quoted_amount_ugx, points_value_ugx
+       FROM washes WHERE id = $1`,
+    [washId]
+  )).rows[0];
+  if (!w || w.status !== 'ready' || !w.paid_online_at || !w.started_by_worker_id) return false;
+
+  let settled = false;
+  let failure: any = null;
+  // settleWash answers an HTTP request; here it answers into these two.
+  const res = { json: (body: any) => { settled = body?.ok === true; return res; } } as any;
+  const next = ((err?: any) => { failure = err; }) as NextFunction;
+  await settleWash(pool, washId, {
+    workerId: w.started_by_worker_id,
+    branchId: w.branch_id,
+    orgId: w.org_id,
+    payTokenConsumed: false,
+    clientId: null,
+    unverifiedReason: 'no_app',
+  }, res, next);
+  if (!settled && failure && failure.code !== 'BAD_STATE') {
+    // Someone may have slid it a moment ago (BAD_STATE): that is fine.
+    console.warn(`[settle] auto-settle of ${washId} skipped: ${failure.code || failure.message}`);
+  }
+  if (settled) {
+    notify('staff', w.started_by_worker_id, 'job_paid_online', {
+      wash_id: washId,
+      plate: w.plate,
+      amount_ugx: Math.max(0, Number(w.quoted_amount_ugx) - Number(w.points_value_ugx || 0)),
+    });
+  }
+  return settled;
+}
+
+// A payment recorded as received closes its car (when washed).
+onWashPaid(autoSettlePaidWash);
 
 // ─── POST /washes/:id/cancel ─────────────────────────────────
 

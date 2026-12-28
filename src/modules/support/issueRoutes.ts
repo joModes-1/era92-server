@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getPool } from '@/db';
 import { createAppError } from '@/middleware/errorHandler';
 import { authenticate } from '@/middleware/auth';
+import { emailIssueReport } from './issueEmail';
 
 const router = Router();
 
@@ -118,9 +119,21 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
     );
     const saved = inserted.rows[0];
 
-    // Email notification was removed from the platform entirely (along with
-    // the rest of the SMTP surface). The report is stored and visible on the
-    // in-app Reports screen; nothing is emailed to anyone any more.
+    // The report is saved. Now email it to the owner over SMTP (SUPPORT_EMAIL).
+    // Not awaited: a slow or broken mail server must never hold up or fail the
+    // person's report. What happened is written on the row (emailed_at /
+    // email_error) and logged; with no SMTP set up nothing is sent.
+    void emailIssueReport(pool, {
+      id: saved.id,
+      reference: saved.reference,
+      created_at: saved.created_at,
+      category: data.category,
+      severity: data.severity,
+      subject: data.subject,
+      body: data.body,
+      context: data.context,
+      reporter: { name: who.name, email: who.email, role: who.role, orgName: who.orgName, branchName: who.branchName },
+    });
 
     res.status(201).json({
       ok: true,

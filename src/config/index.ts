@@ -12,9 +12,19 @@ const envSchema = z.object({
   SEED_SYSADMIN_PASSWORD: z.string().min(6),
   PORT: z.coerce.number().default(3000),
 
-  // All SMTP / email configuration was removed from the platform — no email
-  // is sent from anywhere any more (auth codes go by SMS; issue reports save
-  // in-app and are not emailed). Do not re-add these without a caller.
+  // Email (modules/support/issueEmail): the one thing the server emails is a
+  // reported problem, sent to SUPPORT_EMAIL. Auth codes still go by SMS. All
+  // optional: without SMTP_HOST and SUPPORT_EMAIL a report is only saved.
+  //  SMTP_PORT is read as a number there; SMTP_SECURE=true is for port 465,
+  //  false (587) upgrades the connection with STARTTLS.
+  //  EMAIL_FROM may be "Name <address>"; it falls back to SMTP_USER.
+  SMTP_HOST: z.string().optional(),
+  SMTP_PORT: z.string().optional(),
+  SMTP_SECURE: z.string().optional(),
+  SMTP_USER: z.string().optional(),
+  SMTP_PASS: z.string().optional(),
+  EMAIL_FROM: z.string().optional(),
+  SUPPORT_EMAIL: z.string().optional(),
 
   // Africa's Talking, for SMS verification codes. Both optional: without
   // them SMS is simply off and phone sign-up cannot complete.
